@@ -36,6 +36,8 @@ typedef struct
     uint8_t nmt_state;
 
     uint32_t latest_tpdo_ms;
+    uint32_t tpdo1_last_seen_ms;
+    bool tpdo1_valid, tpdo2_valid;
     uint32_t tpdo2_last_seen_ms;
 
     uint32_t tpdo1_rx_dwt;
@@ -48,6 +50,14 @@ typedef struct
     bool homed;
     /* True only after the bench position reference has been validated. */
     bool bench_reference_validated;
+    /* Runtime window; invalid at startup and after drive restart. */
+    bool bench_window_valid;
+    int32_t bench_min;
+    int32_t bench_max;
+    bool config_write_active; /* true only during a checked SDO transaction */
+    bool fault_reset_active;  /* true only during the explicit clear sequence */
+    bool prepared;
+    int8_t requested_mode;
 } axis_t;
 
 #define AXIS_INIT(node)                      \

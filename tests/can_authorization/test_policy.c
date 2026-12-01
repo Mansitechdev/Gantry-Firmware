@@ -1,171 +1,186 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include "axis.h"
-#include "motion_control.h"
 #include "can_driver.h"
-
-extern axis_t axis_x;
-extern axis_t axis_z;
-
-extern motion_auth_state_t test_x_auth;
-extern motion_auth_state_t test_z_auth;
-extern bool test_x_permitted;
-extern bool test_z_permitted;
-extern bool test_x_enable_active;
-extern bool test_z_enable_active;
-
-extern bool Test_CAN_IsAllowed(
-    const CAN_TxHeaderTypeDef *header,
-    const uint8_t *data);
-
-static int passed = 0;
-static int failed = 0;
-
-static void check(const char *name, bool actual, bool expected)
-{
-    if (actual == expected) {
-        printf("PASS: %s\n", name);
-        passed++;
-    } else {
-        printf("FAIL: %s (expected %d, got %d)\n",
-               name, expected, actual);
-        failed++;
-    }
+#include "motion_control.h"
+#include "canopen_sync.h"
+extern uint32_t test_abort_count;
+extern bool Test_CAN_IsAllowed(const CAN_TxHeaderTypeDef *, const uint8_t *);
+extern axis_t axis_x, axis_z;
+extern motion_auth_state_t test_x_auth, test_z_auth;
+extern bool test_x_permitted, test_z_permitted, test_x_enable_active, test_z_enable_active, test_system_armed;
+extern uint32_t test_free_mailboxes, test_mailbox_release_after, test_ipsr;
+extern CAN_HandleTypeDef hcan1;
+static unsigned failures, passes;
+static void verdict(const char *name, bool pass) {
+    printf("%s: %s\n",pass?"PASS":"FAIL",name);
+    if(pass) ++passes; else ++failures;
 }
-
-static bool test_rpdo1(axis_t *axis, uint16_t cw,
-                       uint8_t mode, uint32_t submode)
+static void check(const char *name, uint32_t id, uint32_t dlc, const uint8_t *d, bool expected)
 {
-    CAN_TxHeaderTypeDef header = {0};
-    header.StdId = axis->rpdo1_cob_id;
-    header.IDE = CAN_ID_STD;
-    header.RTR = CAN_RTR_DATA;
-    header.DLC = 7U;
-
-    uint8_t data[8] = {
-        (uint8_t)cw,
-        (uint8_t)(cw >> 8),
-        mode,
-        (uint8_t)submode,
-        (uint8_t)(submode >> 8),
-        (uint8_t)(submode >> 16),
-        (uint8_t)(submode >> 24),
-        0U
-    };
-
-    return Test_CAN_IsAllowed(&header, data);
+    CAN_TxHeaderTypeDef h = {0}; h.StdId=id; h.DLC=dlc; h.IDE=CAN_ID_STD; h.RTR=CAN_RTR_DATA;
+    verdict(name,Test_CAN_IsAllowed(&h,d)==expected);
 }
-
-
-static bool test_nmt(uint8_t command, uint8_t node)
-{
-    CAN_TxHeaderTypeDef header = {0};
-    header.StdId = 0x000U;
-    header.IDE = CAN_ID_STD;
-    header.RTR = CAN_RTR_DATA;
-    header.DLC = 2U;
-
-    uint8_t data[8] = {command, node};
-    return Test_CAN_IsAllowed(&header, data);
-}
-
 int main(void)
 {
-    axis_x.drive_submode_0x3202 = 9U;
-    axis_z.drive_submode_0x3202 = 9U;
-
-    test_x_auth = MOTION_AUTH_INITIALIZING;
-    test_x_permitted = true;
-
-    axis_x.cia402_state = CIA402_STATE_READY_TO_SWITCH_ON;
-
-    check("Shutdown during initialization",
-          test_rpdo1(&axis_x, 0x0006U, 1U, 9U), true);
-
-    check("Switch On during initialization",
-          test_rpdo1(&axis_x, 0x0007U, 1U, 9U), true);
-
-    check("Enable Operation before SWITCHED ON",
-          test_rpdo1(&axis_x, 0x000FU, 1U, 9U), false);
-
-    axis_x.cia402_state = CIA402_STATE_SWITCHED_ON;
-
-    check("Enable Operation without flag",
-          test_rpdo1(&axis_x, 0x000FU, 1U, 9U), false);
-
-    test_x_enable_active = true;
-
-    check("Enable Operation with authorization",
-          test_rpdo1(&axis_x, 0x000FU, 1U, 9U), true);
-
-    check("Wrong submode rejected",
-          test_rpdo1(&axis_x, 0x000FU, 1U, 8U), false);
-
-    check("Wrong mode rejected",
-          test_rpdo1(&axis_x, 0x000FU, 3U, 9U), false);
-
-    check("New setpoint during initialization rejected",
-          test_rpdo1(&axis_x, 0x001FU, 1U, 9U), false);
-
-    CAN_TxHeaderTypeDef rpdo2 = {0};
-    rpdo2.StdId = axis_x.rpdo2_cob_id;
-    rpdo2.IDE = CAN_ID_STD;
-    rpdo2.RTR = CAN_RTR_DATA;
-    rpdo2.DLC = 8U;
-
-    uint8_t target[8] = {0};
-
-    check("RPDO2 during initialization rejected",
-          Test_CAN_IsAllowed(&rpdo2, target), false);
-
-    test_z_auth = MOTION_AUTH_INITIALIZING;
-    test_z_permitted = false;
-    test_z_enable_active = true;
-    axis_z.cia402_state = CIA402_STATE_SWITCHED_ON;
-
-    check("Z enabling without permission rejected",
-          test_rpdo1(&axis_z, 0x000FU, 1U, 9U), false);
-
-    /* Stop/shutdown requests are allowed without motion authorization.
-     * Frame shape, submode and CiA402 mode must still match. */
-    test_x_auth = MOTION_AUTH_DISABLED;
-    test_x_permitted = false;
-    test_x_enable_active = false;
-    axis_x.safety_gate_ok = false;
-    check("Shutdown while disarmed",
-          test_rpdo1(&axis_x, 0x0006U, 1U, 9U), true);
-    check("Halt while disarmed",
-          test_rpdo1(&axis_x, 0x010FU, 1U, 9U), true);
-    test_x_auth = MOTION_AUTH_FAULT;
-    check("Shutdown after software fault",
-          test_rpdo1(&axis_x, 0x0006U, 1U, 9U), true);
-    check("Halt after software fault",
-          test_rpdo1(&axis_x, 0x010FU, 1U, 9U), true);
-    check("Stop with wrong submode rejected",
-          test_rpdo1(&axis_x, 0x0006U, 1U, 8U), false);
-    check("Stop with wrong mode rejected",
-          test_rpdo1(&axis_x, 0x010FU, 3U, 9U), false);
-    check("Z shutdown permitted while Z motion disabled",
-          test_rpdo1(&axis_z, 0x0006U, 1U, 9U), true);
-    check("Z new setpoint still blocked",
-          test_rpdo1(&axis_z, 0x001FU, 1U, 9U), false);
-
-
-
-    /* NMT authorization tests for the X-only build. */
-    check("NMT Start X allowed",
-          test_nmt(0x01U, 1U), true);
-    check("NMT Start Z rejected",
-          test_nmt(0x01U, 3U), false);
-    check("NMT broadcast Start rejected",
-          test_nmt(0x01U, 0U), false);
-    check("NMT Stop X rejected",
-          test_nmt(0x02U, 1U), false);
-    check("NMT Pre-operational X rejected",
-          test_nmt(0x80U, 1U), false);
-
-    printf("\nResults: %d passed, %d failed\n", passed, failed);
-
-    return failed == 0 ? 0 : 1;
+    uint8_t read[8]={0x40,0x41,0x60,0};
+    uint8_t target_write[8]={0x23,0x7A,0x60,0,10};
+    uint8_t vel_write[8]={0x23,0xFF,0x60,0};
+    uint8_t limit_write[8]={0x23,0x7D,0x60,2,100};
+    uint8_t other_write[8]={0x23,0x40,0x60,0};
+    uint8_t enable[8]={0x0F,0,1,9};
+    uint8_t switch_on[8]={7,0,1,9};
+    uint8_t start[8]={1,1};
+    uint8_t preop[8]={0x80,1};
+    uint8_t stop[8]={6,0,1,9};
+    uint8_t halt[8]={0x0F,1,1,9};
+    uint8_t quick[8]={2,0,1,9};
+    uint8_t reset[8]={0x80,0,1,9};
+    uint8_t setpoint[8]={0x1F,0,1,9};
+    uint8_t target[8]={20,0,0,0,30,0,0,0};
+    axis_x.current_mode=axis_z.current_mode=1;
+    axis_x.requested_mode=axis_z.requested_mode=1;
+    axis_x.drive_submode_0x3202=axis_z.drive_submode_0x3202=9;
+    axis_x.nmt_state=axis_z.nmt_state=5;
+    axis_x.cia402_state=axis_z.cia402_state=CIA402_STATE_SWITCH_ON_DISABLED;
+    axis_x.bench_window_valid=axis_x.bench_reference_validated=true;
+    axis_x.bench_min=-100; axis_x.bench_max=100; axis_x.actual_position=10;
+    check("R1 X read",0x601,8,read,true);
+    check("R1 Z read",0x603,8,read,true);
+    check("Unknown node read",0x602,8,read,false);
+    check("Short read",0x601,7,read,false);
+    read[4]=1; check("Malformed upload",0x601,8,read,false); read[4]=0;
+    check("R4 unscoped write refused",0x601,8,target_write,false);
+    axis_x.config_write_active=true;
+    check("R4 exact stationary target",0x601,8,target_write,true);
+    target_write[4]=11; check("R4 mismatched target refused",0x601,8,target_write,false); target_write[4]=10;
+    check("R4 zero velocity",0x601,8,vel_write,true);
+    vel_write[4]=1; check("R4 nonzero velocity refused",0x601,8,vel_write,false); vel_write[4]=0;
+    check("R4 exact window limit",0x601,8,limit_write,true);
+    check("R4 other object refused",0x601,8,other_write,false);
+    axis_x.statusword=0x0010; check("R4 voltage enabled bit refused",0x601,8,target_write,false); axis_x.statusword=0;
+    axis_x.cia402_state=CIA402_STATE_OPERATION_ENABLED;
+    check("R4 hardware enabled refused even if software disabled",0x601,8,target_write,false);
+    test_x_auth=MOTION_AUTH_READY; axis_x.cia402_state=CIA402_STATE_SWITCH_ON_DISABLED;
+    check("R4 software READY refused even if power off",0x601,8,target_write,false);
+    axis_x.config_write_active=false;
+    test_x_auth=MOTION_AUTH_DISABLED;
+    check("R2 shutdown disarmed",0x201,7,stop,true);
+    check("R2 quick stop disarmed",0x201,7,quick,true);
+    check("Halt may not enable a disabled power stage",0x201,7,halt,false);
+    axis_x.cia402_state=CIA402_STATE_OPERATION_ENABLED;
+    check("R2 Halt while disarmed and drive enabled",0x201,7,halt,true);
+    test_x_auth=MOTION_AUTH_FAULT;
+    check("R2 Halt after software fault",0x201,7,halt,true);
+    check("R2 shutdown after software fault",0x201,7,stop,true);
+    check("R2 Z shutdown while Z unauthorized",0x203,7,stop,true);
+    stop[2]=3; check("R2 stop wrong mode refused",0x201,7,stop,false); stop[2]=1;
+    stop[3]=8; check("R2 stop wrong submode refused",0x201,7,stop,false); stop[3]=9;
+    check("Fault reset enabled drive refused",0x201,7,reset,false);
+    axis_x.cia402_state=CIA402_STATE_FAULT; axis_x.fault_reset_active=true;
+    check("R2 scoped disarmed fault reset",0x201,7,reset,true);
+    test_system_armed=true; check("Fault reset while armed refused",0x201,7,reset,false); test_system_armed=false;
+    axis_x.fault_reset_active=false; check("Unscoped fault reset refused",0x201,7,reset,false);
+    test_x_auth=MOTION_AUTH_DISABLED; axis_x.cia402_state=CIA402_STATE_SWITCH_ON_DISABLED;
+    check("R3 NMT start X",0,2,start,true); start[1]=3; check("R3 NMT start Z",0,2,start,true);
+    start[1]=0; check("NMT broadcast refused",0,2,start,false);
+    start[1]=1; start[0]=0x81; check("NMT reset node refused",0,2,start,false);
+    start[0]=0x82; check("NMT reset communication refused",0,2,start,false);
+    start[0]=2; check("NMT Stop refused",0,2,start,false);
+    check("R3 preop disabled X",0,2,preop,true);
+    axis_x.cia402_state=CIA402_STATE_OPERATION_ENABLED;
+    check("Preop enabled drive refused",0,2,preop,false);
+    check("R5 disarmed enable refused",0x201,7,enable,false);
+    test_x_permitted=true; axis_x.prepared=true; test_x_auth=MOTION_AUTH_INITIALIZING;
+    axis_x.current_mode=3; axis_x.cia402_state=CIA402_STATE_SWITCH_ON_DISABLED;
+    check("R5 authorized mode selection on shutdown",0x201,7,stop,true);
+    axis_x.current_mode=1; axis_x.cia402_state=CIA402_STATE_READY_TO_SWITCH_ON;
+    check("R5 switch on",0x201,7,switch_on,true);
+    check("Enable before switched on refused",0x201,7,enable,false);
+    axis_x.cia402_state=CIA402_STATE_SWITCHED_ON;
+    check("Enable without sequence authorization refused",0x201,7,enable,false);
+    test_x_enable_active=true; check("R5 enable sequence authorized",0x201,7,enable,true);
+    enable[2]=8; check("Enable wrong mode refused",0x201,7,enable,false); enable[2]=1;
+    check("Setpoint during initialization refused",0x201,7,setpoint,false);
+    check("RPDO2 during initialization refused",0x301,8,target,false);
+    test_x_auth=MOTION_AUTH_READY; axis_x.cia402_state=CIA402_STATE_OPERATION_ENABLED;
+    check("RPDO2 closed gate refused",0x301,8,target,false);
+    axis_x.safety_gate_ok=true; check("R5 bounded RPDO2 authorized",0x301,8,target,true);
+    check("R5 new setpoint authorized",0x201,7,setpoint,true);
+    target[0]=101; check("RPDO2 outside window refused",0x301,8,target,false); target[0]=20;
+    target[4]=31; check("RPDO2 velocity cap",0x301,8,target,false); target[4]=30;
+    check("Z RPDO2 without authorization refused",0x303,8,target,false);
+    check("R6 SYNC refused while scheduler off",0x80,0,target,false);
+    CAN_TxHeaderTypeDef h={.StdId=0x601,.DLC=8,.IDE=CAN_ID_STD,.RTR=CAN_RTR_DATA};
+    uint32_t mb=0; can_driver_tx_diag_t diag={0};
+    test_free_mailboxes=0; test_mailbox_release_after=2;
+    verdict("TX waits for mailbox in thread context",CAN_Driver_Transmit(&hcan1,&h,read,&mb)==HAL_OK);
+    test_free_mailboxes=0; verdict("TX full bounded timeout",CAN_Driver_Transmit(&hcan1,&h,read,&mb)==HAL_TIMEOUT);
+    verdict("Timeout recorded",CAN_Driver_GetLastTxFailure(&diag)&&diag.failure_count==1&&diag.policy_ok==1&&diag.hal_status==HAL_TIMEOUT);
+    test_ipsr=1; verdict("ISR full returns without waiting",CAN_Driver_Transmit(&hcan1,&h,read,&mb)==HAL_BUSY); test_ipsr=0;
+    h.StdId=0x602; verdict("Rejected TX returns error",CAN_Driver_Transmit(&hcan1,&h,read,&mb)==HAL_ERROR);
+    verdict("Most recent failure and count",CAN_Driver_GetLastTxFailure(&diag)&&diag.failure_count==3&&diag.policy_ok==0&&diag.cob_id==0x602);
+    /* Exercise the production scheduler and mailbox policy together. */
+    CANopen_SYNC_Init(); hcan1.State=HAL_CAN_STATE_LISTENING;
+    hcan1.ErrorCode=0; test_free_mailboxes=3; h.StdId=0x601;
+    verdict("R6 invalid period refused",CANopen_SYNC_Start(0)==HAL_ERROR);
+    verdict("R6 start with idle controller",CANopen_SYNC_Start(10)==HAL_OK);
+    test_system_armed=false; axis_x.safety_gate_ok=false;
+    check("R6 global authorization independent of arming/gate",0x80,0,target,true);
+    check("R6 nonzero DLC refused",0x80,1,target,false);
+    axis_x.safety_gate_ok=true; test_x_permitted=true;
+    check("PP RPDO2 refused while diagnostic SYNC active",0x301,8,target,false);
+    check("R2 shutdown still authorized while SYNC active",0x201,7,stop,true);
+    axis_x.safety_gate_ok=false;
+    verdict("Reset while enabled refused",CANopen_SYNC_ResetFault()==HAL_BUSY);
+    test_free_mailboxes=1;
+    verdict("Reserve last mailbox for SYNC",CAN_Driver_Transmit(&hcan1,&h,read,&mb)==HAL_TIMEOUT);
+    test_free_mailboxes=2;
+    verdict("Normal traffic permitted with reservation intact",CAN_Driver_Transmit(&hcan1,&h,read,&mb)==HAL_OK);
+    test_free_mailboxes=1;
+    for (unsigned i=0;i<9;i++) CANopen_SYNC_TimerTick();
+    verdict("Scheduler does not send before 10 ticks",CANopen_SYNC_GetCycleCount()==0);
+    CANopen_SYNC_TimerTick();
+    verdict("SYNC consumes reserved mailbox at tick 10",CANopen_SYNC_GetCycleCount()==1 && CANopen_SYNC_GetState()->tx_pending);
+    check("Pending SYNC rejects duplicate",0x80,0,target,false);
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX1);
+    verdict("Unrelated mailbox completion ignored",CANopen_SYNC_GetState()->tx_pending);
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
+    verdict("Matching completion releases ownership",!CANopen_SYNC_GetState()->tx_pending);
+    for(unsigned i=0;i<10;i++) CANopen_SYNC_TimerTick();
+    verdict("Next SYNC scheduled",CANopen_SYNC_GetCycleCount()==2 && CANopen_SYNC_GetState()->tx_pending);
+    for(unsigned i=0;i<10;i++) CANopen_SYNC_TimerTick();
+    verdict("Missed completion latches fault and stops",CANopen_SYNC_HasTxFault() && !CANopen_SYNC_IsEnabled());
+    test_free_mailboxes=3;
+    verdict("Reset refuses unresolved pending frame",CANopen_SYNC_ResetFault()==HAL_BUSY);
+    for(unsigned i=0;i<30;i++) CANopen_SYNC_CheckTimeout();
+    verdict("Timed out frame gets one abort request",test_abort_count==1);
+    CANopen_SYNC_OnTxAbort(CAN_TX_MAILBOX0);
+    verdict("Restart without explicit reset refused",CANopen_SYNC_Start(10)==HAL_BUSY);
+    test_free_mailboxes=2;
+    verdict("Reset requires idle mailboxes",CANopen_SYNC_ResetFault()==HAL_BUSY);
+    test_free_mailboxes=3;
+    verdict("Explicit stopped-state reset clears latch",CANopen_SYNC_ResetFault()==HAL_OK && !CANopen_SYNC_HasTxFault());
+    verdict("Restart following verified reset",CANopen_SYNC_Start(10)==HAL_OK);
+    CANopen_SYNC_OnCanError(HAL_CAN_ERROR_BOF); hcan1.ErrorCode=HAL_CAN_ERROR_BOF;
+    verdict("Bus-off between frames latches fault",!CANopen_SYNC_IsEnabled() && CANopen_SYNC_HasTxFault());
+    verdict("Software reset cannot hide bus-off",CANopen_SYNC_ResetFault()==HAL_BUSY);
+    hcan1.ErrorCode=0;
+    verdict("Reset after CAN recovery",CANopen_SYNC_ResetFault()==HAL_OK);
+    test_free_mailboxes=1;
+    verdict("No mailbox reservation when stopped",CAN_Driver_Transmit(&hcan1,&h,read,&mb)==HAL_OK);
+    CANopen_SYNC_Init(); test_free_mailboxes=3;
+    verdict("Gated scheduler starts for policy integration test",CANopen_SYNC_StartTargetGated(1)==HAL_OK);
+    h.StdId=0x80; h.DLC=0;
+    verdict("Production driver rejects raw SYNC in target gate",CAN_Driver_Transmit(&hcan1,&h,target,&mb)==HAL_ERROR);
+    h.StdId=0x601; h.DLC=8;
+    verdict("Production driver rejects unrelated traffic in target gate",CAN_Driver_Transmit(&hcan1,&h,read,&mb)==HAL_ERROR);
+    h.StdId=0x201; h.DLC=7;
+    verdict("Production driver keeps R2 stop access and cancels gate",CAN_Driver_Transmit(&hcan1,&h,stop,&mb)==HAL_OK && !CANopen_SYNC_IsEnabled() && CANopen_SYNC_HasTxFault());
+    CANopen_SYNC_Init(); test_free_mailboxes=3;
+    verdict("Gated transport does not unlock CSP target policy",CANopen_SYNC_StartTargetGated(1)==HAL_OK &&
+        CANopen_SYNC_QueueTarget(1,20,30)==HAL_ERROR && CANopen_SYNC_HasTxFault());
+    verdict("Gated transport fault does not send SYNC",CANopen_SYNC_GetCycleCount()==0 && !CANopen_SYNC_IsEnabled());
+    printf("\nResults: %u passed, %u failed\n",passes,failures);
+    return failures?1:0;
 }

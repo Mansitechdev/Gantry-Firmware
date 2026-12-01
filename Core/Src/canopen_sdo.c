@@ -233,6 +233,7 @@ HAL_StatusTypeDef CANopen_ReadStatusword(
 
     while ((HAL_GetTick() - start_time) < timeout_ms)
     {
+        CAN_Driver_ServiceRx();
         if (CAN_Driver_PopSDOResponse(&frame))
         {
             if (CANopen_SDO_ResponseMatches(
@@ -279,6 +280,7 @@ HAL_StatusTypeDef CANopen_ReadU8(
 
     while ((HAL_GetTick() - start_time) < timeout_ms)
     {
+        CAN_Driver_ServiceRx();
         if (CAN_Driver_PopSDOResponse(&frame))
         {
             if (CANopen_SDO_ResponseMatches(
@@ -322,6 +324,7 @@ HAL_StatusTypeDef CANopen_ReadU16(
 
     while ((HAL_GetTick() - start_time) < timeout_ms)
     {
+        CAN_Driver_ServiceRx();
         if (CAN_Driver_PopSDOResponse(&frame))
         {
             if (!CANopen_SDO_ResponseMatches(node_id, index, subindex,
@@ -358,6 +361,7 @@ HAL_StatusTypeDef CANopen_ReadU32(
 
     while ((HAL_GetTick() - start_time) < timeout_ms)
     {
+        CAN_Driver_ServiceRx();
         if (CAN_Driver_PopSDOResponse(&frame))
         {
             if (CANopen_SDO_ResponseMatches(
@@ -405,6 +409,7 @@ HAL_StatusTypeDef CANopen_SDO_Write32Confirmed(
 
     while ((HAL_GetTick() - start_time) < timeout_ms)
     {
+        CAN_Driver_ServiceRx();
         if (CAN_Driver_PopSDOResponse(&frame))
         {
             if (!CANopen_SDO_ResponseMatches(
@@ -439,6 +444,7 @@ HAL_StatusTypeDef CANopen_SDO_Write16Confirmed(
 
     while ((HAL_GetTick() - start_time) < timeout_ms)
     {
+        CAN_Driver_ServiceRx();
         if (CAN_Driver_PopSDOResponse(&frame))
         {
             if (!CANopen_SDO_ResponseMatches(
@@ -468,6 +474,7 @@ HAL_StatusTypeDef CANopen_SDO_Write8Confirmed(
         return HAL_ERROR;
     while ((HAL_GetTick() - start) < timeout_ms)
     {
+        CAN_Driver_ServiceRx();
         if (!CAN_Driver_PopSDOResponse(&frame)) continue;
         if (!CANopen_SDO_ResponseMatches(node_id, index, subindex,
                                           &frame.header, frame.data)) continue;

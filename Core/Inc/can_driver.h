@@ -6,28 +6,16 @@
 #include <stdint.h>
 #define CAN_DRIVER_RX_RING_SIZE 64U
 
-/* Compile-time, mutually exclusive transmit profiles. DEFAULT = diagnostics. */
-#define CAN_TX_LEVEL_DIAGNOSTIC  0U
-#define CAN_TX_LEVEL_CONFIG      1U
-#define CAN_TX_LEVEL_MOTION      2U
-#ifndef CAN_TX_LEVEL
-#define CAN_TX_LEVEL CAN_TX_LEVEL_DIAGNOSTIC
-#endif
-#if ((CAN_TX_LEVEL != CAN_TX_LEVEL_DIAGNOSTIC) && \
-     (CAN_TX_LEVEL != CAN_TX_LEVEL_CONFIG) && \
-     (CAN_TX_LEVEL != CAN_TX_LEVEL_MOTION))
-#error "Invalid CAN TX level: no unrestricted mode exists"
-#endif
-
-
 typedef struct
 {
     CAN_RxHeaderTypeDef header;
     uint8_t data[8];
     uint32_t dwt_timestamp;
+    uint32_t rx_tick_ms; /* ISR observation, not main-loop processing time */
 } can_driver_rx_frame_t;
 typedef struct
 {
+    uint32_t failure_count;
     uint32_t timestamp;
     uint32_t cob_id;
     uint32_t dlc;
@@ -41,22 +29,11 @@ typedef struct
 bool CAN_Driver_GetLastTxFailure(
     can_driver_tx_diag_t *diag
 );
-HAL_StatusTypeDef CAN_Driver_WaitTxFree(
-    uint32_t timeout_ms
-);
 
+void CAN_Driver_ServiceRx(void);
 bool CAN_Driver_PopRxTimestamped(can_driver_rx_frame_t *frame);
 bool CAN_Driver_PopSDOResponse(can_driver_rx_frame_t *frame);
 uint32_t CAN_Driver_GetRxDroppedCount(void);
-/* Narrow one-shot permission for a single X 0x607A download; no Z writes. */
-bool CAN_Driver_ArmXTargetWrite(uint32_t expected_raw);
-void CAN_Driver_CancelXTargetWrite(void);
-/* Narrow one-shot configuration permissions. Default builds reject writes. */
-bool CAN_Driver_ArmCSPPeriodWrite(uint8_t node_id, uint8_t subindex, uint8_t value);
-void CAN_Driver_CancelCSPPeriodWrite(void);
-bool CAN_Driver_ArmZPrepWrite(uint16_t index, uint8_t sub, uint32_t value);
-void CAN_Driver_CancelZPrepWrite(void);
-
 /*
  * Configure the existing CAN filter and start CAN.
  *

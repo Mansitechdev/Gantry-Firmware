@@ -8,12 +8,12 @@ HAL_StatusTypeDef CANopen_NMT_Send(
     canopen_nmt_command_t command)
 {
     CAN_TxHeaderTypeDef header = {0};
-    uint8_t data[2] = {0};
+    uint8_t data[8] = {0};
     uint32_t mailbox = 0U;
 
     /*
-     * Node ID 0 is legal for NMT and means
-     * "all nodes", so do not reject it here.
+     * Eight-byte backing buffer for the bxCAN HAL; DLC remains 2.
+     * Addressed Start/Pre-op only, as enforced by CAN_Driver_Transmit.
      */
 
     header.StdId = 0x000U;

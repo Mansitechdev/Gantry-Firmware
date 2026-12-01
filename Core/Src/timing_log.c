@@ -42,7 +42,8 @@ uint32_t TimingLog_GetCount(void)
 bool TimingLog_Record(
     const timing_log_entry_t *entry)
 {
-    if (entry == NULL)
+    if (entry == NULL ||
+        (entry->target_valid_mask & ~(TIMING_LOG_TARGET_X | TIMING_LOG_TARGET_Z)) != 0U)
     {
         return false;
     }
@@ -59,6 +60,10 @@ bool TimingLog_Record(
     }
 
     timing_log[timing_log_count] = *entry;
+    if ((entry->target_valid_mask & TIMING_LOG_TARGET_X) == 0U)
+        timing_log[timing_log_count].x_target = 0;
+    if ((entry->target_valid_mask & TIMING_LOG_TARGET_Z) == 0U)
+        timing_log[timing_log_count].z_target = 0;
     timing_log_count++;
 
     return true;

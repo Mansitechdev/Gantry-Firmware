@@ -47,3 +47,6 @@ bool Motion_IsEnableSequenceActive(const axis_t *axis)
 
     return false;
 }
+
+bool test_system_armed = false;
+bool Motion_IsSystemArmed(void) { return test_system_armed; }

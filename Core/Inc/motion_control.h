@@ -7,6 +7,7 @@
 
 /* Global motion safety permission check */
 bool Motion_IsPermitted(const axis_t *axis);
+bool Motion_IsSystemArmed(void);
 typedef enum
 {
     MOTION_AUTH_DISABLED = 0,
@@ -48,6 +49,9 @@ motion_result_t Motion_WaitStatuswordBit(
     uint16_t mask,
     uint8_t expected_set,
     uint32_t timeout_ms);
+motion_result_t Motion_PrepareAxis(axis_t *axis);
+motion_result_t Motion_ClearFault(axis_t *axis);
+/* PP only until the separate CSP integration is validated. */
 motion_result_t Motion_EnableAxis(
     axis_t *axis,
     int8_t mode,

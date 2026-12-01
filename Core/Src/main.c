@@ -33,6 +33,7 @@
 #include "canopen_sync.h"
 #include "sync_group.h"
 #include "canopen_nmt.h"
+#include "pdo_mode.h"
 #include "timing_log.h"
 #include <stdint.h>
 #include <stdbool.h>
@@ -47,20 +48,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-/*#define ENABLE_MOTION_COMMANDS 0U
-#define ENABLE_Z_MOTION       0U*/
-#ifndef ENABLE_MOTION_COMMANDS
-#define ENABLE_MOTION_COMMANDS 0U
-#endif
-
-#ifndef ENABLE_Z_MOTION
-#define ENABLE_Z_MOTION 0U
-#endif
-#if defined(MOTION_LAB_BUILD) && (MOTION_LAB_BUILD == 1)
-#define FIRMWARE_BUILD_NAME "Motion_Lab"
-#else
-#define FIRMWARE_BUILD_NAME "Diagnostic"
-#endif
+#define FIRMWARE_BUILD_NAME "lab-wed"
 /* =========================================================
  * X2 NODE-ID CHANGE SAFETY
  *
@@ -74,6 +62,10 @@
 #define X2_NODE_ID_TARGET           AXIS_X2_EXPECTED_NODE_ID
 #define SYNC_GROUP_HEARTBEAT_TIMEOUT_MS   1500U
 #define SYNC_GROUP_FEEDBACK_TIMEOUT_MS     500U
+/* Drives produce heartbeats every 10 s (0x1017 = 10000, Week 12/13 bench).
+ * Console/arming freshness must exceed 2.5 periods, or ref/arm refuse and an
+ * armed axis is faulted between heartbeats. */
+#define CONSOLE_HEARTBEAT_TIMEOUT_MS    25000U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -116,6 +108,7 @@ static uint8_t console_rx_char;
 static char console_buffer[64];
 static volatile uint32_t console_index = 0U;
 static volatile bool console_command_ready = false;
+static volatile bool console_overflow = false;
 static bool motion_armed = false;
 static uint32_t last_logged_cycle = 0U;
 CAN_TxHeaderTypeDef TxHeader;
@@ -334,14 +327,14 @@ void CANopen_UpdateAxisFromTPDO1(
     axis_t *axis,
     CAN_RxHeaderTypeDef *rx_header,
     uint8_t *rx_data,
-    uint32_t rx_dwt_timestamp
+    uint32_t rx_dwt_timestamp, uint32_t rx_tick_ms
 );
 
 void CANopen_UpdateAxisFromTPDO2(
     axis_t *axis,
     CAN_RxHeaderTypeDef *rx_header,
     uint8_t *rx_data,
-    uint32_t rx_dwt_timestamp
+    uint32_t rx_dwt_timestamp, uint32_t rx_tick_ms
 );
 
 void CANopen_HandleSDOResponse(
@@ -368,7 +361,7 @@ void CANopen_UpdateAxisFromTPDO1(
     axis_t *axis,
     CAN_RxHeaderTypeDef *rx_header,
     uint8_t *rx_data,
-    uint32_t rx_dwt_timestamp)
+    uint32_t rx_dwt_timestamp, uint32_t rx_tick_ms)
 {
     uint16_t statusword;
     int8_t mode;
@@ -389,7 +382,9 @@ void CANopen_UpdateAxisFromTPDO1(
         axis->cia402_state = CIA402_DecodeState(statusword);
         axis->current_mode = mode;
 
-        axis->latest_tpdo_ms = HAL_GetTick();
+        axis->latest_tpdo_ms = rx_tick_ms;
+        axis->tpdo1_last_seen_ms = rx_tick_ms;
+        axis->tpdo1_valid = true;
 
         /* Precise timestamp captured in CAN RX interrupt */
         axis->tpdo1_rx_dwt = rx_dwt_timestamp;
@@ -399,7 +394,7 @@ void CANopen_UpdateAxisFromTPDO2(
     axis_t *axis,
     CAN_RxHeaderTypeDef *rx_header,
     uint8_t *rx_data,
-    uint32_t rx_dwt_timestamp)
+    uint32_t rx_dwt_timestamp, uint32_t rx_tick_ms)
 {
     int32_t actual_position;
 
@@ -416,10 +411,9 @@ void CANopen_UpdateAxisFromTPDO2(
     {
         axis->actual_position = actual_position;
 
-        uint32_t now_ms = HAL_GetTick();
-
-        axis->latest_tpdo_ms = now_ms;
-        axis->tpdo2_last_seen_ms = now_ms;
+        axis->latest_tpdo_ms = rx_tick_ms;
+        axis->tpdo2_last_seen_ms = rx_tick_ms;
+        axis->tpdo2_valid = true;
 
         /* Precise timestamp captured in CAN RX interrupt */
         axis->tpdo2_rx_dwt = rx_dwt_timestamp;
@@ -877,114 +871,39 @@ if ((index == 0x6041) &&
 }
 void TimingLog_TryRecordCurrentCycle(void)
 {
-    const canopen_sync_state_t *sync =
-        CANopen_SYNC_GetState();
-
-    if (!TimingLog_IsRunning())
-    {
+    if (!TimingLog_IsRunning()) return;
+    canopen_sync_cycle_t cycle = {0};
+    if (!CANopen_SYNC_GetCompletedCycle(&cycle) || cycle.cycle == last_logged_cycle)
         return;
-    }
-
-    if ((sync == NULL) || (!sync->enabled))
-    {
-        return;
-    }
-
-    if (sync->cycle_count == 0U)
-    {
-        return;
-    }
-
-    if (sync->cycle_count == last_logged_cycle)
-    {
-        return;
-    }
-
-    /*
-     * Both TPDO2 frames must belong to the current
-     * SYNC cycle.
-     *
-     * Unsigned subtraction also handles DWT wraparound.
-     */
-    uint32_t cycle_window_cycles =
-        (SystemCoreClock / 1000U) *
-        sync->period_ms;
-
-    uint32_t x_delay =
-        axis_x.tpdo2_rx_dwt -
-        sync->scheduled_ts;
-
-    uint32_t z_delay =
-        axis_z.tpdo2_rx_dwt -
-        sync->scheduled_ts;
-
-    if (x_delay >= cycle_window_cycles)
-    {
-        return;
-    }
-
-    if (z_delay >= cycle_window_cycles)
-    {
-        return;
-    }
-
+    uint32_t now = DWT->CYCCNT;
+    uint32_t clocks_per_ms = SystemCoreClock / 1000U;
+    uint32_t now_ms = HAL_GetTick();
+    if (!axis_x.tpdo1_valid || !axis_z.tpdo1_valid || !axis_x.tpdo2_valid || !axis_z.tpdo2_valid ||
+        (uint32_t)(now_ms-axis_x.tpdo1_last_seen_ms)>cycle.period_ms ||
+        (uint32_t)(now_ms-axis_z.tpdo1_last_seen_ms)>cycle.period_ms ||
+        (uint32_t)(now_ms-axis_x.tpdo2_last_seen_ms)>cycle.period_ms ||
+        (uint32_t)(now_ms-axis_z.tpdo2_last_seen_ms)>cycle.period_ms) return;
+    /* Diagnostic capture only: both position and status frames must be
+     * observed in the completed cycle's conservative timestamp window. */
+    if (!CANopen_SYNC_FeedbackIsCurrent(&cycle, axis_x.tpdo1_rx_dwt, now, clocks_per_ms) ||
+        !CANopen_SYNC_FeedbackIsCurrent(&cycle, axis_z.tpdo1_rx_dwt, now, clocks_per_ms) ||
+        !CANopen_SYNC_FeedbackIsCurrent(&cycle, axis_x.tpdo2_rx_dwt, now, clocks_per_ms) ||
+        !CANopen_SYNC_FeedbackIsCurrent(&cycle, axis_z.tpdo2_rx_dwt, now, clocks_per_ms)) return;
     timing_log_entry_t entry = {0};
-
-    entry.cycle =
-        sync->cycle_count;
-
-    entry.sync_request_dwt =
-        sync->scheduled_ts;
-
-    entry.sync_tx_complete_dwt =
-        sync->tx_complete_ts;
-
-    entry.x1_tpdo2_rx_dwt =
-        axis_x.tpdo2_rx_dwt;
-
-    entry.x2_tpdo2_rx_dwt =
-        axis_z.tpdo2_rx_dwt;
-
-    entry.x1_position =
-        axis_x.actual_position;
-
-    entry.x2_position =
-        axis_z.actual_position;
-
-    entry.flags = 0U;
-
-    if (TimingLog_Record(&entry))
-    {
-        last_logged_cycle =
-            sync->cycle_count;
-    }
+    entry.cycle = cycle.cycle;
+    entry.sync_request_dwt = cycle.scheduled_dwt;
+    entry.sync_tx_complete_dwt = cycle.completed_dwt;
+    entry.x1_tpdo2_rx_dwt = axis_x.tpdo2_rx_dwt;
+    entry.x2_tpdo2_rx_dwt = axis_z.tpdo2_rx_dwt;
+    entry.x1_position = axis_x.actual_position;
+    entry.x2_position = axis_z.actual_position;
+    /* Do not record a snapshot if the scheduler crossed a cycle boundary. */
+    canopen_sync_cycle_t confirm = {0};
+    if (!CANopen_SYNC_GetCompletedCycle(&confirm) || confirm.cycle != cycle.cycle ||
+        confirm.scheduled_dwt != cycle.scheduled_dwt) return;
+    if (TimingLog_Record(&entry)) last_logged_cycle = cycle.cycle;
 }
-bool Motion_IsPermitted(const axis_t *axis)
-{
-#if ENABLE_MOTION_COMMANDS == 0U
-    (void)axis;
-    return false;
-#else
-    if ((axis == NULL) || (!motion_armed))
-    {
-        return false;
-    }
-
-    if (axis == &axis_x)
-    {
-        return true;
-    }
-
-#if ENABLE_Z_MOTION != 0U
-    if (axis == &axis_z)
-    {
-        return true;
-    }
-#endif
-
-    return false;
-#endif
-}
+bool Motion_IsSystemArmed(void) { return motion_armed; }
 
 static bool Motion_TargetWithinDriveLimits(
     uint8_t node_id,
@@ -1041,317 +960,288 @@ static bool Motion_CalculateBoundedTarget(
 
     return true;
 }
-/* Per-axis RAM-only observations. Invalidated by drive BOOT-UP. */
-static bool ref_observation_valid[2] = {false, false};
-static int32_t ref_observed_position[2] = {0, 0};
-#define x_ref_observation_valid ref_observation_valid[0]
-#define x_ref_observed_position ref_observed_position[0]
-
-static void Console_AxisRefObservation(const char *cmd, axis_t *axis)
+/* A reference command is an operator assertion of physically checked clearance,
+ * not homing. Never infer clearance from encoder data. */
+static uint32_t boot_count[2];
+static uint32_t boot_epoch;
+static pdo_mode_t verified_pdo_mode=PDO_MODE_UNKNOWN;
+static uint32_t Console_SessionEpoch(void) { return boot_epoch; }
+static const char *Console_PdoModeName(void)
 {
-    const unsigned idx = (axis == &axis_x) ? 0U : 1U;
-    const char label = (idx == 0U) ? 'X' : 'Z';
-    const bool clear = strstr(cmd, "ref clear") != NULL;
-    const bool status = strstr(cmd, "ref status") != NULL;
-    const bool capture = strstr(cmd, "ref capture") != NULL;
-    char msg[200];
-    uint32_t first = 0U, second = 0U;
-    uint16_t sw = 0U;
-    bool allowed = false;
-    if (clear) {
-        ref_observation_valid[idx] = false;
-        axis->homed = false;
-        axis->bench_reference_validated = false;
-        snprintf(msg, sizeof(msg), "%c REF | cleared HOMED=0 NO_MOTION\r\n", label);
-    } else if (status) {
-        snprintf(msg, sizeof(msg),
-                 "%c REF | captured=%u position=%ld homed=%u validated=%u NO_MOTION\r\n",
-                 label, (unsigned)ref_observation_valid[idx],
-                 (long)ref_observed_position[idx],
-                 (unsigned)axis->homed, (unsigned)axis->bench_reference_validated);
-    } else {
-    	allowed = (axis->nmt_state == 0x05U ||
-    	           axis->nmt_state == 0x7FU) &&
-                  Motion_GetAuthState(axis) == MOTION_AUTH_DISABLED &&
-                  !axis->safety_gate_ok &&
-                  CANopen_ReadStatusword(axis->node_id, &sw, 500U) == HAL_OK &&
-                  CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
-                  CANopen_ReadU32(axis->node_id, 0x6064U, 0U, &first, 500U) == HAL_OK;
-        if (allowed) {
-            HAL_Delay(50U);
-            allowed = CANopen_ReadU32(axis->node_id, 0x6064U, 0U,
-                                     &second, 500U) == HAL_OK;
+    return verified_pdo_mode==PDO_MODE_PP ? "PP" : verified_pdo_mode==PDO_MODE_CSP ? "CSP" : "UNKNOWN";
+}
+static void Console_Print(const char *msg)
+{
+    HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), 100U);
+}
+static bool Console_HbFresh(const axis_t *a)
+{
+    return a->heartbeat_last_seen_ms != 0U &&
+        (uint32_t)(HAL_GetTick()-a->heartbeat_last_seen_ms) <= CONSOLE_HEARTBEAT_TIMEOUT_MS;
+}
+static bool Console_ReadDrive(axis_t *a, int32_t *position, int32_t *velocity)
+{
+    uint16_t sw=0U; uint8_t mode=0U; uint32_t sub=0U, pos=0U, vel=0U;
+    uint32_t epoch=boot_epoch;
+    if (CANopen_ReadStatusword(a->node_id,&sw,200U)!=HAL_OK ||
+        CANopen_ReadU8(a->node_id,0x6061U,0U,&mode,200U)!=HAL_OK ||
+        CANopen_ReadU32(a->node_id,0x3202U,0U,&sub,200U)!=HAL_OK ||
+        CANopen_ReadU32(a->node_id,0x6064U,0U,&pos,200U)!=HAL_OK ||
+        CANopen_ReadU32(a->node_id,0x606CU,0U,&vel,200U)!=HAL_OK) return false;
+    CAN_Driver_ServiceRx();
+    if (epoch!=boot_epoch) return false;
+    a->statusword=sw; a->cia402_state=CIA402_DecodeState(sw);
+    a->current_mode=(int8_t)mode; a->drive_submode_0x3202=sub;
+    a->actual_position=(int32_t)pos; *position=(int32_t)pos; *velocity=(int32_t)vel;
+    return true;
+}
+static bool Console_PowerOff(const axis_t *a)
+{
+    return (a->statusword & 0x0010U)==0U &&
+        (a->cia402_state==CIA402_STATE_SWITCH_ON_DISABLED ||
+         a->cia402_state==CIA402_STATE_READY_TO_SWITCH_ON);
+}
+static axis_t *Console_Axis(const char *name)
+{
+    if (strcmp(name,"x")==0) return &axis_x;
+    if (strcmp(name,"z")==0) return &axis_z;
+    return NULL;
+}
+static void Console_Reference(axis_t *a, long minus, long plus)
+{
+    int32_t p1=0,p2=0,v=0; char msg[180]; uint32_t epoch=boot_epoch;
+    if (a==NULL || motion_armed || minus<=0 || plus<=0 || minus>INT32_MAX || plus>INT32_MAX ||
+        Motion_GetAuthState(a)!=MOTION_AUTH_DISABLED || !Console_HbFresh(a) ||
+        a->nmt_state!=0x05U) goto refused;
+    a->bench_window_valid=false; a->bench_reference_validated=false; a->prepared=false;
+    if (!Console_ReadDrive(a,&p1,&v) || !Console_PowerOff(a) || v < -1 || v > 1) goto refused;
+    HAL_Delay(50U); CAN_Driver_ServiceRx();
+    if (!Console_ReadDrive(a,&p2,&v) || !Console_PowerOff(a) || v < -1 || v > 1 ||
+        (int64_t)p2-p1 < -1 || (int64_t)p2-p1 > 1 || epoch!=boot_epoch ||
+        !Console_HbFresh(a) || a->nmt_state!=0x05U) goto refused;
+    int64_t lo=(int64_t)p2-minus, hi=(int64_t)p2+plus;
+    if (lo<INT32_MIN || hi>INT32_MAX) goto refused;
+    a->bench_min=(int32_t)lo; a->bench_max=(int32_t)hi;
+    a->bench_window_valid=true; a->bench_reference_validated=true;
+    snprintf(msg,sizeof(msg),"REF | node=%u actual=%ld window=[%ld,%ld] drift=%ld validated=1 MANUAL_CLEARANCE_ONLY\r\n",
+        a->node_id,(long)p2,(long)lo,(long)hi,(long)((int64_t)p2-p1)); Console_Print(msg); return;
+refused:
+    Console_Print("ERR REF | requires disarmed, operational, stationary, power off, checked clearance and valid offsets\r\n");
+}
+static void Console_Status(void)
+{
+    axis_t *axes[]={&axis_x,&axis_z}; char msg[256];
+    const canopen_sync_state_t *sync=CANopen_SYNC_GetState();
+    snprintf(msg,sizeof(msg),"STATUS | build=%s armed=%u rx_drop=%lu SYNC=%s period=%lu cycles=%lu completed=%lu log_count=%lu tx_fault=%u pending=%u PDO=%s CSP=BLOCKED\r\n",
+        FIRMWARE_BUILD_NAME,(unsigned)motion_armed,(unsigned long)CAN_Driver_GetRxDroppedCount(),
+        CANopen_SYNC_IsEnabled()?"ON":"OFF",(unsigned long)sync->period_ms,(unsigned long)sync->cycle_count,
+        (unsigned long)sync->completed_cycle_count,(unsigned long)TimingLog_GetCount(),
+        (unsigned)CANopen_SYNC_HasTxFault(),(unsigned)sync->tx_pending,Console_PdoModeName()); Console_Print(msg);
+    if (CANopen_SYNC_IsEnabled() || sync->tx_pending) {
+        /* Cached synchronous feedback only; avoid a long SDO dump. */
+        uint32_t clocks=SystemCoreClock/1000U, now=DWT->CYCCNT;
+        for (unsigned i=0;i<2;i++) {
+            axis_t *a=axes[i];
+            unsigned long age1=(a->tpdo1_rx_dwt && clocks)?(unsigned long)((uint32_t)(now-a->tpdo1_rx_dwt)/clocks):UINT32_MAX;
+            unsigned long age2=(a->tpdo2_rx_dwt && clocks)?(unsigned long)((uint32_t)(now-a->tpdo2_rx_dwt)/clocks):UINT32_MAX;
+            snprintf(msg,sizeof(msg),"SYNC AXIS %c | nmt=%02X sw=%04X mode=%d actual=%ld hb=%u tpdo1_age_ms=%lu tpdo2_age_ms=%lu CACHED\r\n",
+                i?'Z':'X',a->nmt_state,a->statusword,a->current_mode,(long)a->actual_position,
+                (unsigned)Console_HbFresh(a),age1,age2); Console_Print(msg);
         }
-        const int64_t drift = (int64_t)(int32_t)second - (int64_t)(int32_t)first;
-        allowed = allowed && drift >= -1 && drift <= 1;
-        if (capture) {
-            ref_observation_valid[idx] = allowed;
-            axis->homed = false;
-            axis->bench_reference_validated = false;
-            if (allowed) ref_observed_position[idx] = (int32_t)second;
-            snprintf(msg, sizeof(msg),
-                     "%c REF CAPTURE | ok=%u position=%ld stable=%u HOMED=0 NO_MOTION\r\n",
-                     label, (unsigned)allowed, (long)(int32_t)second,
-                     (unsigned)(drift >= -1 && drift <= 1));
-        } else {
-            const int64_t offset = (int64_t)(int32_t)second -
-                                   (int64_t)ref_observed_position[idx];
-            const bool match = allowed && ref_observation_valid[idx] &&
-                               offset >= -1 && offset <= 1;
-            if (!match) ref_observation_valid[idx] = false;
-            snprintf(msg, sizeof(msg),
-                     "%c REF VERIFY | match=%u current=%ld recorded=%ld HOMED=0 NO_MOTION\r\n",
-                     label, (unsigned)match, (long)(int32_t)second,
-                     (long)ref_observed_position[idx]);
-        }
+        return;
     }
-    HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), HAL_MAX_DELAY);
-}
-
-/* Read-only X preflight. Does not establish homing or permit actuation. */
-static void Console_XPreflight(void)
-{
-    uint16_t sw = 0U;
-    uint8_t mode = 0U;
-    uint32_t actual = 0U, target = 0U;
-    uint32_t min_raw = 0U, max_raw = 0U, accel = 0U;
-    HAL_StatusTypeDef a = CANopen_ReadStatusword(1U, &sw, 500U);
-    HAL_StatusTypeDef b = CANopen_ReadU8(1U, 0x6061U, 0x00U, &mode, 500U);
-    HAL_StatusTypeDef c = CANopen_ReadU32(1U, 0x6064U, 0x00U, &actual, 500U);
-    HAL_StatusTypeDef d = CANopen_ReadU32(1U, 0x607AU, 0x00U, &target, 500U);
-    HAL_StatusTypeDef e = CANopen_ReadU32(1U, 0x607DU, 0x01U, &min_raw, 500U);
-    HAL_StatusTypeDef f = CANopen_ReadU32(1U, 0x607DU, 0x02U, &max_raw, 500U);
-    HAL_StatusTypeDef g = CANopen_ReadU32(1U, 0x6083U, 0x00U, &accel, 500U);
-    const bool readable = a == HAL_OK && b == HAL_OK && c == HAL_OK &&
-                          d == HAL_OK && e == HAL_OK && f == HAL_OK && g == HAL_OK;
-    const int32_t low = (int32_t)min_raw;
-    const int32_t high = (int32_t)max_raw;
-    const int32_t x = (int32_t)actual;
-    const int32_t t = (int32_t)target;
-    const int64_t diff = (int64_t)t - (int64_t)x;
-    const bool limits_ok = low < high && x >= low && x <= high &&
-                           t >= low && t <= high;
-    const bool target_ok = diff >= -1 && diff <= 1;
-    const bool disabled = a == HAL_OK &&
-        CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED;
-    const bool preflight_ok = readable && disabled && limits_ok && target_ok &&
-        axis_x.homed && axis_x.bench_reference_validated &&
-        LAB_ACTUATION_APPROVED != 0U;
-    char msg[300];
-    int len = snprintf(msg, sizeof(msg),
-        "X PREFLIGHT | reads=%u status=0x%04X mode=%lu actual=%ld target=%ld "
-        "limits=[%ld,%ld] accel=%lu homed=%u ref=%u actuation=%u "
-        "READY=%u (READ ONLY)\r\n",
-        (unsigned)readable, (unsigned)sw, (unsigned long)mode,
-        (long)x, (long)t, (long)low, (long)high,
-        (unsigned long)accel, (unsigned)axis_x.homed,
-        (unsigned)axis_x.bench_reference_validated,
-        (unsigned)(LAB_ACTUATION_APPROVED != 0U),
-        (unsigned)preflight_ok);
-    if (len > 0)
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg) - 1),
-            HAL_MAX_DELAY);
-
-    /* Separate communication success from motion readiness.  This report
-     * only diagnoses prerequisites; it never sets homed/reference flags,
-     * writes CANopen objects, or opens any motor authorization gate. */
-    int64_t distance_low = (int64_t)x - (int64_t)low;
-    int64_t distance_high = (int64_t)high - (int64_t)x;
-    len = snprintf(msg, sizeof(msg),
-        "X BLOCKERS | sdo=%u disabled=%u limits_valid=%u "
-        "actual_in_limits=%u target_in_limits=%u target_match=%u "
-        "homed=%u ref=%u lock=%u\r\n",
-        (unsigned)readable, (unsigned)disabled,
-        (unsigned)(readable && low < high),
-        (unsigned)(readable && low < high && x >= low && x <= high),
-        (unsigned)(readable && low < high && t >= low && t <= high),
-        (unsigned)(readable && target_ok),
-        (unsigned)axis_x.homed, (unsigned)axis_x.bench_reference_validated,
-        (unsigned)(LAB_ACTUATION_APPROVED == 0U));
-    if (len > 0)
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg) - 1),
-            HAL_MAX_DELAY);
-
-    /* Signed 64-bit distance calculations avoid overflowing around a
-     * 32-bit encoder wrap.  Negative distance denotes a limit violation. */
-    len = snprintf(msg, sizeof(msg),
-        "X OFFSETS | target_minus_actual=%ld "
-        "actual_minus_min=%ld max_minus_actual=%ld "
-        "(DRIVE UNITS; NOT MM)\r\n",
-        (long)diff, (long)distance_low,
-        (long)distance_high);
-    if (len > 0)
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg) - 1),
-            HAL_MAX_DELAY);
-}
-/* X-only homing diagnostics: SDO UPLOADS ONLY. Never set homed or ref. */
-static void Console_XHomingPreflight(void)
-{
-    uint16_t sw = 0U;
-    uint8_t method = 0U, mode = 0U;
-    uint32_t actual = 0U, target = 0U, inputs = 0U, raw_inputs = 0U;
-    uint32_t min_raw = 0U, max_raw = 0U;
-    bool sw_ok = CANopen_ReadStatusword(1U, &sw, 500U) == HAL_OK;
-    bool method_ok = CANopen_ReadU8(1U, 0x6098U, 0U, &method, 500U) == HAL_OK;
-    bool mode_ok = CANopen_ReadU8(1U, 0x6061U, 0U, &mode, 500U) == HAL_OK;
-    bool actual_ok = CANopen_ReadU32(1U, 0x6064U, 0U, &actual, 500U) == HAL_OK;
-    bool target_ok = CANopen_ReadU32(1U, 0x607AU, 0U, &target, 500U) == HAL_OK;
-    bool min_ok = CANopen_ReadU32(1U, 0x607DU, 1U, &min_raw, 500U) == HAL_OK;
-    bool max_ok = CANopen_ReadU32(1U, 0x607DU, 2U, &max_raw, 500U) == HAL_OK;
-    bool inputs_ok = CANopen_ReadU32(1U, 0x60FDU, 0U, &inputs, 500U) == HAL_OK;
-    bool raw_ok = CANopen_ReadU32(1U, 0x3240U, 5U, &raw_inputs, 500U) == HAL_OK;
-    bool reads = sw_ok && method_ok && mode_ok && actual_ok && target_ok &&
-                 min_ok && max_ok && inputs_ok && raw_ok;
-    bool disabled = sw_ok &&
-        CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED;
-    bool nmt_ok = axis_x.nmt_state == 0x05U;
-    bool stationary_observation_only = disabled && !motion_armed &&
-        Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
-        !axis_x.safety_gate_ok;
-    char msg[256];
-    int len = snprintf(msg, sizeof(msg),
-        "X HOMING PREFLIGHT | reads=%u nmt=%02X sw=%04X disabled=%u "
-        "method=%d mode=%u actual=%ld target=%ld limits=[%ld,%ld] "
-        "inputs=%08lX raw=%08lX\r\n",
-        (unsigned)reads, (unsigned)axis_x.nmt_state, (unsigned)sw,
-        (unsigned)disabled, (int)(int8_t)method, (unsigned)mode,
-        (long)(int32_t)actual, (long)(int32_t)target,
-        (long)(int32_t)min_raw, (long)(int32_t)max_raw,
-        (unsigned long)inputs, (unsigned long)raw_inputs);
-    if (len > 0)
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg) - 1),
-            HAL_MAX_DELAY);
-
-    /* Safety status is descriptive, not authorization. Method 35 does not
-     * demonstrate a verified machine reference or safe physical limits. */
-    len = snprintf(msg, sizeof(msg),
-        "X HOMING BLOCKERS | reads=%u nmt_operational=%u "
-        "disabled_and_disarmed=%u method35=%u homed=%u ref=%u "
-        "HOMING_AUTHORIZED=0 (READ ONLY; NO MOTION)\r\n",
-        (unsigned)reads, (unsigned)nmt_ok,
-        (unsigned)stationary_observation_only,
-        (unsigned)(method_ok && method == 35U),
-        (unsigned)axis_x.homed,
-        (unsigned)axis_x.bench_reference_validated);
-    if (len > 0)
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg) - 1),
-            HAL_MAX_DELAY);
-}
-
-/* Stage 2 X-only homing review FSM. This FSM is intentionally read-only.
- * It must NEVER issue CiA 402 enable, opmode writes, or homing start RPDOs.
- * It must NEVER mark an axis homed or validate a physical reference. */
-typedef enum {
-    X_HOME_REVIEW_CHECK_COMM = 0,
-    X_HOME_REVIEW_CHECK_DISABLED,
-    X_HOME_REVIEW_CHECK_METHOD,
-    X_HOME_REVIEW_CHECK_REFERENCE,
-    X_HOME_REVIEW_LOCKED
-} x_home_review_state_t;
-
-static void Console_XHomingStage2(void)
-{
-    x_home_review_state_t state = X_HOME_REVIEW_CHECK_COMM;
-    uint16_t sw = 0U;
-    uint8_t method = 0U;
-    uint8_t mode = 0U;
-    uint32_t actual = 0U;
-    bool comm_ok = false;
-    bool disabled_ok = false;
-    bool method_ok = false;
-    bool reference_ok = false;
-
-    /* Sequential read-only review: short-circuit on failed prerequisites. */
-    comm_ok = CANopen_ReadStatusword(1U, &sw, 500U) == HAL_OK &&
-              CANopen_ReadU8(1U, 0x6098U, 0U, &method, 500U) == HAL_OK &&
-              CANopen_ReadU8(1U, 0x6061U, 0U, &mode, 500U) == HAL_OK &&
-              CANopen_ReadU32(1U, 0x6064U, 0U, &actual, 500U) == HAL_OK;
-    if (comm_ok)
-    {
-        state = X_HOME_REVIEW_CHECK_DISABLED;
-        disabled_ok = axis_x.nmt_state == 0x05U &&
-                      CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
-                      !motion_armed &&
-                      Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
-                      !axis_x.safety_gate_ok;
+    for (unsigned i=0;i<2;i++) {
+        axis_t *a=axes[i]; int32_t p=0,v=0; uint32_t t=0,tv=0,lo=0,hi=0;
+        bool ok=Console_ReadDrive(a,&p,&v) &&
+            CANopen_ReadU32(a->node_id,0x607AU,0U,&t,200U)==HAL_OK &&
+            CANopen_ReadU32(a->node_id,0x60FFU,0U,&tv,200U)==HAL_OK &&
+            CANopen_ReadU32(a->node_id,0x607DU,1U,&lo,200U)==HAL_OK &&
+            CANopen_ReadU32(a->node_id,0x607DU,2U,&hi,200U)==HAL_OK;
+        snprintf(msg,sizeof(msg),"AXIS %c | reads=%u hb=%u boot=%lu nmt=%02X sw=%04X mode=%d auth=%d ref=%u window=[%ld,%ld] actual=%ld vel=%ld target=%ld target_vel=%ld limits=[%ld,%ld]\r\n",
+          i?'Z':'X',(unsigned)ok,(unsigned)Console_HbFresh(a),(unsigned long)boot_count[i],a->nmt_state,a->statusword,a->current_mode,(int)Motion_GetAuthState(a),
+          (unsigned)a->bench_window_valid,(long)a->bench_min,(long)a->bench_max,(long)p,(long)v,(long)(int32_t)t,(long)(int32_t)tv,(long)(int32_t)lo,(long)(int32_t)hi); Console_Print(msg);
     }
-    if (comm_ok && disabled_ok)
-    {
-        state = X_HOME_REVIEW_CHECK_METHOD;
-        method_ok = method == 35U;
-    }
-    if (comm_ok && disabled_ok && method_ok)
-    {
-        state = X_HOME_REVIEW_CHECK_REFERENCE;
-        /* Observation alone is NOT a machine reference. */
-        reference_ok = axis_x.bench_reference_validated;
-    }
-    /* No EXECUTE state exists. Even fully passing checks stay locked. */
-    if (comm_ok && disabled_ok && method_ok && reference_ok)
-        state = X_HOME_REVIEW_LOCKED;
-
-    char msg[240];
-    int len = snprintf(msg, sizeof(msg),
-        "X HOMING STAGE2 | state=%u comm=%u disabled=%u method35=%u "
-        "reference=%u sw=%04X mode=%u actual=%ld "
-        "HOMING_AUTHORIZED=0 NO_WRITE NO_ENABLE NO_MOTION\r\n",
-        (unsigned)state, (unsigned)comm_ok, (unsigned)disabled_ok,
-        (unsigned)method_ok, (unsigned)reference_ok, (unsigned)sw,
-        (unsigned)mode, (long)(int32_t)actual);
-    if (len > 0)
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg) - 1),
-            HAL_MAX_DELAY);
 }
-
-#if (LAB_Z_PREP_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U) && \
-    (LAB_Z_WINDOW_CONFIRMED == 1U) && (CAN_TX_LEVEL == CAN_TX_LEVEL_MOTION)
-static bool Console_ZPrepIdle(void)
+/* Shutdown can remove holding torque. Z must be physically supported and
+ * assessed by the supervising operator before a disable request. */
+static bool Console_Disable(axis_t *a)
 {
-    return !motion_armed && !axis_x.safety_gate_ok && !axis_z.safety_gate_ok &&
-        Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
-        Motion_GetAuthState(&axis_z) == MOTION_AUTH_DISABLED && axis_z.nmt_state == 0x7FU;
-}
-static bool Console_ZPrepStationary(bool allow_ready, uint32_t *p, uint16_t *sw)
-{
-    uint32_t first = 0U, second = 0U, vel = 0U;
-    if (!Console_ZPrepIdle()) return false;
-    for (unsigned i = 0U; i < 2U; ++i)
-    {
-        if (CANopen_ReadStatusword(3U, sw, 500U) != HAL_OK ||
-            !(CIA402_DecodeState(*sw) == CIA402_STATE_SWITCH_ON_DISABLED ||
-              (allow_ready && CIA402_DecodeState(*sw) == CIA402_STATE_READY_TO_SWITCH_ON)) ||
-            CANopen_ReadU32(3U, 0x606CU, 0U, &vel, 500U) != HAL_OK || vel != 0U ||
-            CANopen_ReadU32(3U, 0x6064U, 0U, i == 0U ? &first : &second, 500U) != HAL_OK)
-            return false;
-        if (i == 0U) HAL_Delay(50U);
+    int32_t p=0,v=0; uint32_t epoch=boot_epoch;
+    a->safety_gate_ok=false;
+    if (!Console_ReadDrive(a,&p,&v) || v < -1 || v > 1 || epoch!=boot_epoch) goto failed;
+    if (!Console_PowerOff(a)) {
+        if (a->nmt_state!=0x05U || a->current_mode==0 || v < -1 || v > 1 ||
+            epoch!=boot_epoch || CANopen_SendRPDO1(a->rpdo1_cob_id,0x0006U,a->current_mode,a->drive_submode_0x3202)!=HAL_OK) goto failed;
+        uint32_t start=HAL_GetTick(); bool confirmed=false;
+        do { confirmed=Console_ReadDrive(a,&p,&v) && Console_PowerOff(a) && v>=-1 && v<=1 && epoch==boot_epoch;
+             if (confirmed) break;
+             HAL_Delay(10U); CAN_Driver_ServiceRx();
+        } while ((uint32_t)(HAL_GetTick()-start)<1000U);
+        if (!confirmed) goto failed;
     }
-    *p = second;
-    return Console_ZPrepIdle() && first == second && Motion_ZBenchWindowContains((int32_t)second);
+    Motion_AuthDisable(a); a->bench_window_valid=false; a->bench_reference_validated=false;
+    return true;
+failed:
+    Motion_AuthFault(a); a->bench_window_valid=false; a->bench_reference_validated=false; return false;
 }
-static bool Console_ZPrepWrite32(uint16_t index, uint8_t sub, uint32_t value,
-                                 uint32_t expected_pos, bool *attempted)
+static void Console_InvalidatePdoState(void)
 {
-    uint32_t pos = 0U, readback = 0U;
-    uint16_t sw = 0U;
-    if (!ref_observation_valid[1] || !Console_ZPrepStationary(false, &pos, &sw) ||
-        pos != expected_pos || (int32_t)pos != ref_observed_position[1] ||
-        !CAN_Driver_ArmZPrepWrite(index, sub, value)) return false;
-    *attempted = true;
-    HAL_StatusTypeDef ack = CANopen_SDO_Write32Confirmed(3U, index, sub, value, 500U);
-    CAN_Driver_CancelZPrepWrite();
-    return ack == HAL_OK && CANopen_ReadU32(3U, index, sub, &readback, 500U) == HAL_OK &&
-        readback == value && Console_ZPrepStationary(false, &pos, &sw) && pos == expected_pos;
+    verified_pdo_mode=PDO_MODE_UNKNOWN;
+    motion_armed=false;
+    axis_x.bench_window_valid=axis_z.bench_window_valid=false;
+    axis_x.bench_reference_validated=axis_z.bench_reference_validated=false;
+    axis_x.prepared=axis_z.prepared=false;
+    axis_x.config_write_active=axis_z.config_write_active=false;
 }
-#endif
-
+static void Console_PdoDiagnostic(const char *action, bool ok, const pdo_mode_diag_t *d)
+{
+    char msg[220];
+    snprintf(msg,sizeof(msg),"%s | result=%u PDO=%s stage=%u node=%u index=0x%04X sub=%u expected=0x%08lX observed=0x%08lX may_have_changed=%u\r\n",
+        action,ok?0U:1U,Console_PdoModeName(),d->stage,d->node,d->index,d->subindex,
+        (unsigned long)d->expected,(unsigned long)d->observed,(unsigned)d->may_have_changed); Console_Print(msg);
+}
+static void Console_PdoMode(pdo_mode_t requested)
+{
+    pdo_mode_diag_t d={0};
+    if (motion_armed || CANopen_SYNC_IsEnabled() || CANopen_SYNC_GetState()->tx_pending) {
+        Console_Print("ERR PDO MODE | requires disarmed, SYNC off and idle, both axes power off\r\n"); return;
+    }
+    Console_InvalidatePdoState();
+    bool ok=PdoMode_Configure(&axis_x,&axis_z,requested,Console_SessionEpoch,&d);
+    if (ok) verified_pdo_mode=requested;
+    if (!ok && d.may_have_changed) { Motion_AuthFault(&axis_x); Motion_AuthFault(&axis_z); }
+    Console_PdoDiagnostic("PDO MODE",ok,&d);
+    if (!ok && d.may_have_changed) Console_Print("ERR PDO PARTIAL | inspect both drives; no automatic rollback; references invalid\r\n");
+}
+static bool Console_SyncBothOff(void)
+{
+    int32_t p=0,v=0; uint32_t epoch=boot_epoch;
+    axis_t *axes[2]={&axis_x,&axis_z};
+    if (motion_armed) return false;
+    for (unsigned i=0;i<2;i++) {
+        axis_t *a=axes[i];
+        if (Motion_GetAuthState(a)!=MOTION_AUTH_DISABLED || !Console_HbFresh(a) ||
+            !Console_ReadDrive(a,&p,&v) || !Console_PowerOff(a) || v < -1 || v > 1 ||
+            !Console_HbFresh(a) || epoch!=boot_epoch) return false;
+    }
+    return true;
+}
 void Console_HandleCommand(const char *cmd)
 {
+    char axis_name[8], action[12], extra;
+    long minus=0,plus=0;
+    CAN_Driver_ServiceRx();
+    if (strcmp(cmd,"status")==0) { Console_Status(); return; }
+    if (strcmp(cmd,"log start")==0) {
+        if (!CANopen_SYNC_IsEnabled() || CANopen_SYNC_HasTxFault() || motion_armed ||
+            !Console_PowerOff(&axis_x) || !Console_PowerOff(&axis_z) || TimingLog_IsRunning()) {
+            Console_Print("ERR LOG START | requires idle-drive SYNC diagnostic active, capture stopped\r\n"); return;
+        }
+        TimingLog_Start(); last_logged_cycle=0U;
+        Console_Print("LOG START | diagnostic capture, old records cleared\r\n"); return;
+    }
+    if (strcmp(cmd,"log stop")==0) {
+        TimingLog_Stop(); Console_Print("LOG STOP | capture stopped\r\n"); return;
+    }
+    if (strcmp(cmd,"sync off")==0) {
+        TimingLog_Stop();
+        CANopen_SYNC_Stop(); /* Desk scheduler cannot coexist with enabled motion. */
+        uint32_t start=HAL_GetTick();
+        while (CANopen_SYNC_GetState()->tx_pending && (uint32_t)(HAL_GetTick()-start)<50U) {
+            CAN_Driver_ServiceRx(); HAL_Delay(1U);
+        }
+        Console_Print(CANopen_SYNC_GetState()->tx_pending?"ERR SYNC OFF | pending frame unresolved\r\n":"SYNC OFF | result=0 pending=0\r\n"); return;
+    }
+    if (strcmp(cmd,"sync reset")==0) {
+        bool ok=!CANopen_SYNC_IsEnabled() && !CANopen_SYNC_GetState()->tx_pending &&
+            Console_SyncBothOff() && CANopen_SYNC_ResetFault()==HAL_OK;
+        Console_Print(ok?"SYNC RESET | result=0\r\n":"ERR SYNC RESET | stop, verify both drives disabled and resolve CAN fault first\r\n"); return;
+    }
+    if (strncmp(cmd,"sync on",7U)==0) {
+        if (strcmp(cmd,"sync on 10")!=0 || motion_armed || CANopen_SYNC_IsEnabled() ||
+            CANopen_SYNC_GetState()->tx_pending || CANopen_SYNC_HasTxFault() || verified_pdo_mode!=PDO_MODE_CSP) {
+            Console_Print("ERR SYNC ON | 10 ms only; requires verified CSP PDO mode, disarmed, no SYNC fault\r\n"); return;
+        }
+        pdo_mode_diag_t d={0};
+        if (!PdoMode_Verify(&axis_x,&axis_z,PDO_MODE_CSP,Console_SessionEpoch,&d)) {
+            Console_InvalidatePdoState(); Console_PdoDiagnostic("SYNC VERIFY",false,&d); return;
+        }
+        axis_x.tpdo1_valid=axis_x.tpdo2_valid=false;
+        axis_z.tpdo1_valid=axis_z.tpdo2_valid=false;
+        bool ok=CANopen_SYNC_Start(10U)==HAL_OK;
+        Console_Print(ok?"SYNC ON | result=0 period=10 DISABLED-DRIVE DIAGNOSTIC ONLY\r\n":"ERR SYNC ON | controller not idle or faulted\r\n"); return;
+    }
+    /* The desk-only SYNC checkpoint cannot enable or move any drive.
+     * Retain status, stop/fault inspection and diagnostic access only. */
+    if (CANopen_SYNC_IsEnabled() || CANopen_SYNC_GetState()->tx_pending) {
+        if (strcmp(cmd,"tx diag")!=0 && strncmp(cmd,"csp inspect",11U)!=0 &&
+            strcmp(cmd,"halt x")!=0 && strcmp(cmd,"halt z")!=0) {
+            Console_Print("ERR COMMAND | SYNC diagnostic active; stop SYNC before configuration or motion\r\n"); return;
+        }
+    }
+    if (strcmp(cmd,"pdo mode pp")==0 || strcmp(cmd,"pdo mode csp")==0) {
+        Console_PdoMode(strcmp(cmd,"pdo mode csp")==0?PDO_MODE_CSP:PDO_MODE_PP); return;
+    }
+    if (sscanf(cmd,"ref %7s %ld %ld %c",axis_name,&minus,&plus,&extra)==3) {
+        Console_Reference(Console_Axis(axis_name),minus,plus); return;
+    }
+    if (sscanf(cmd,"nmt %11s %7s %c",action,axis_name,&extra)==2) {
+        bool pre=strcmp(action,"preop")==0;
+        if (!pre && strcmp(action,"start")!=0) { Console_Print("ERR NMT action\r\n"); return; }
+        axis_t *one=Console_Axis(axis_name); bool all=strcmp(axis_name,"all")==0;
+        if ((!one && !all) || motion_armed) { Console_Print("ERR NMT | disarm first; x/z/all only\r\n"); return; }
+        verified_pdo_mode=PDO_MODE_UNKNOWN;
+        axis_t *axes[]={&axis_x,&axis_z};
+        for (unsigned i=0;i<2;i++) if (all || axes[i]==one) {
+            axis_t *a=axes[i]; int32_t p=0,v=0; char msg[100];
+            bool ok=(!pre || (Console_ReadDrive(a,&p,&v) && Console_PowerOff(a))) &&
+                CANopen_NMT_Send(a->node_id,pre?CANOPEN_NMT_PRE_OPERATIONAL:CANOPEN_NMT_START)==HAL_OK;
+            if (ok) { uint32_t start=HAL_GetTick();
+                do { CAN_Driver_ServiceRx(); if (a->nmt_state==(pre?0x7FU:0x05U) && Console_HbFresh(a)) break; HAL_Delay(1U); }
+                while ((uint32_t)(HAL_GetTick()-start)<1500U);
+                ok=a->nmt_state==(pre?0x7FU:0x05U) && Console_HbFresh(a); }
+            snprintf(msg,sizeof(msg),"NMT | node=%u result=%u state=0x%02X\r\n",a->node_id,ok?0U:1U,a->nmt_state); Console_Print(msg);
+        } return;
+    }
+    if (strcmp(cmd,"arm")==0) {
+        bool x=axis_x.bench_window_valid && axis_x.bench_reference_validated && axis_x.nmt_state==0x05U && Console_HbFresh(&axis_x) && Motion_GetAuthState(&axis_x)!=MOTION_AUTH_FAULT;
+        bool z=axis_z.bench_window_valid && axis_z.bench_reference_validated && axis_z.nmt_state==0x05U && Console_HbFresh(&axis_z) && Motion_GetAuthState(&axis_z)!=MOTION_AUTH_FAULT;
+        if (!x && !z) { Console_Print("ERR ARM | no valid operational reference\r\n"); return; }
+        motion_armed=true; Console_Print("ARM | armed=1 NO_AUTOMATIC_MOTION\r\n"); return;
+    }
+    if (sscanf(cmd,"enable %7s %11s %c",axis_name,action,&extra)==2) {
+        axis_t *a=Console_Axis(axis_name); int32_t p=0,v=0; char msg[128];
+        motion_result_t result=MOTION_RESULT_COMM_ERROR;
+        if (a && strcmp(action,"pp")==0 && motion_armed && Console_HbFresh(a) && Console_ReadDrive(a,&p,&v)) {
+            uint8_t t1=0,t2=0;
+            if (CANopen_ReadU8(a->node_id,0x1400U,2U,&t1,200U)==HAL_OK &&
+                CANopen_ReadU8(a->node_id,0x1401U,2U,&t2,200U)==HAL_OK && t1==255U && t2==255U)
+                result=Motion_EnableAxis(a,1,a->drive_submode_0x3202,1000U);
+            else Console_Print("ERR ENABLE | PP requires asynchronous RPDO1/RPDO2 type 255\r\n");
+        }
+        snprintf(msg,sizeof(msg),"ENABLE | axis=%s result=%d mode=%d prepared=%u sw=0x%04X\r\n",axis_name,(int)result,a?a->current_mode:0,a?(unsigned)a->prepared:0U,a?a->statusword:0U); Console_Print(msg); return;
+    }
+    if (strcmp(cmd,"disarm")==0) {
+        motion_armed=false; Motion_AuthDisable(&axis_x); Motion_AuthDisable(&axis_z);
+        Console_Print("DISARM | software authorization revoked; holding torque not changed\r\n"); return;
+    }
+    if (sscanf(cmd,"disable %7s %c",axis_name,&extra)==1) {
+        bool all=strcmp(axis_name,"all")==0;
+        axis_t *a=all?NULL:Console_Axis(axis_name);
+        if (!all && !a) { Console_Print("ERR DISABLE axis\r\n"); return; }
+        /* Disable one axis without silently dropping the other axis' torque. */
+        if (all) motion_armed=false;
+        axis_t *axes[]={&axis_x,&axis_z};
+        for (unsigned i=0;i<2;i++) if (all || a==axes[i]) {
+            bool ok=Console_Disable(axes[i]); char msg[100];
+            snprintf(msg,sizeof(msg),"DISABLE | axis=%c result=%u armed=%u POWER_OFF_NOT_SAFETY_RATED\r\n",i?'Z':'X',ok?0U:1U,(unsigned)motion_armed); Console_Print(msg);
+        } return;
+    }
+    if (sscanf(cmd,"clear %7s %c",axis_name,&extra)==1) {
+        axis_t *a=Console_Axis(axis_name); char msg[100];
+        motion_result_t r=a?Motion_ClearFault(a):MOTION_RESULT_COMM_ERROR;
+        snprintf(msg,sizeof(msg),"CLEAR | axis=%s result=%d\r\n",axis_name,(int)r); Console_Print(msg); return;
+    }
     /* CSP capability and timing inventory: SDO READS ONLY.  The existing
      * RPDO layout is not sufficient evidence that CSP is safe to enable.
      * Never change a drive object, NMT state, or the motion gate here. */
@@ -1367,7 +1257,7 @@ void Console_HandleCommand(const char *cmd)
                 (axis_index == 1U && only_x)) continue;
             axis_t *axis = axis_index == 0U ? &axis_x : &axis_z;
             const char *label = axis_index == 0U ? "X" : "Z";
-            uint32_t supported = 0U, following_window = 0U;
+            uint32_t supported = 0U, following_window = 0U, sync_us = 0U;
             uint32_t actual = 0U, target = 0U;
             uint8_t period_units = 0U, period_index_raw = 0U;
             uint8_t mode_display_raw = 0U;
@@ -1378,6 +1268,7 @@ void Console_HandleCommand(const char *cmd)
                                                 &period_units, 500U) == HAL_OK;
             const bool ok_index = CANopen_ReadU8(axis->node_id, 0x60C2U, 2U,
                                                 &period_index_raw, 500U) == HAL_OK;
+            const bool ok_sync = CANopen_ReadU32(axis->node_id, 0x1006U, 0U, &sync_us, 500U) == HAL_OK;
             const bool ok_follow = CANopen_ReadU32(axis->node_id, 0x6065U, 0U,
                                                    &following_window, 500U) == HAL_OK;
             const bool ok_actual = CANopen_ReadU32(axis->node_id, 0x6064U, 0U,
@@ -1390,21 +1281,21 @@ void Console_HandleCommand(const char *cmd)
                                                        &sw, 500U) == HAL_OK;
             const int8_t exponent = (int8_t)period_index_raw;
             const bool csp_supported = ok_modes && (supported & (1UL << 7)) != 0U;
-            const bool period_20ms = ok_units && ok_index &&
-                                     period_units == 20U && exponent == -3;
-            char message[350];
+            const bool period_10ms = ok_units && ok_index &&
+                                     period_units == 10U && exponent == -3;
+            char message[400];
             int length = snprintf(message, sizeof(message),
                 "CSP INSPECT | axis=%s node=%u modes_ok=%u supported=0x%08lX "
                 "csp_bit7=%u period_ok=%u period_units=%u period_exp=%d "
-                "period_20ms=%u follow_ok=%u follow_window=%lu "
+                "period_10ms=%u sync_ok=%u sync_us=%lu follow_ok=%u follow_window=%lu "
                 "mode_ok=%u mode=%d sw_ok=%u sw=0x%04X "
                 "pos_ok=%u actual=%ld target_ok=%u stored=%ld "
                 "nmt=0x%02X NO_WRITE NO_ENABLE NO_MOTION\r\n",
                 label, (unsigned)axis->node_id,
                 (unsigned)ok_modes, (unsigned long)supported,
                 (unsigned)csp_supported, (unsigned)(ok_units && ok_index),
-                (unsigned)period_units, (int)exponent, (unsigned)period_20ms,
-                (unsigned)ok_follow, (unsigned long)following_window,
+                (unsigned)period_units, (int)exponent, (unsigned)period_10ms,
+                (unsigned)ok_sync,(unsigned long)sync_us, (unsigned)ok_follow, (unsigned long)following_window,
                 (unsigned)ok_mode, (int)(int8_t)mode_display_raw,
                 (unsigned)ok_sw, (unsigned)sw,
                 (unsigned)ok_actual, (long)(int32_t)actual,
@@ -1415,273 +1306,6 @@ void Console_HandleCommand(const char *cmd)
                     (uint16_t)((length < (int)sizeof(message)) ? length :
                                (int)sizeof(message) - 1), HAL_MAX_DELAY);
         }
-        return;
-    }
-    /* CSP interpolation-period configuration. Never sets mode, controlword,
-     * NMT state, target, or SYNC. Must be a dedicated CONFIG/nonactuating build. */
-    if (strncmp(cmd, "csp period set ", 15) == 0)
-    {
-        char axis_char = 0, extra = 0;
-        unsigned requested = 0U;
-        const bool parsed = sscanf(cmd, "csp period set %c %u %c",
-                                   &axis_char, &requested, &extra) == 2 &&
-                            (axis_char == 'x' || axis_char == 'z') && requested == 20U;
-        if (!parsed)
-        {
-            const char *msg = "CSP PERIOD | usage: csp period set x|z 20; NO_WRITE\r\n";
-            HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), HAL_MAX_DELAY);
-            return;
-        }
-#if (LAB_CSP_PERIOD_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U) && \
-    (CAN_TX_LEVEL == CAN_TX_LEVEL_CONFIG)
-        axis_t *axis = axis_char == 'x' ? &axis_x : &axis_z;
-        uint16_t sw = 0U;
-        uint8_t previous_units = 0U, previous_exp = 0U;
-        uint8_t new_units = 0U, new_exp = 0U;
-        uint32_t supported = 0U;
-        const bool safe = !motion_armed && !axis->safety_gate_ok &&
-            axis->nmt_state == 0x7FU &&
-            Motion_GetAuthState(axis) == MOTION_AUTH_DISABLED &&
-            CANopen_ReadStatusword(axis->node_id, &sw, 500U) == HAL_OK &&
-            CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
-            CANopen_ReadU32(axis->node_id, 0x6502U, 0U, &supported, 500U) == HAL_OK &&
-            (supported & (1UL << 7)) != 0U &&
-            CANopen_ReadU8(axis->node_id, 0x60C2U, 1U, &previous_units, 500U) == HAL_OK &&
-            CANopen_ReadU8(axis->node_id, 0x60C2U, 2U, &previous_exp, 500U) == HAL_OK;
-        HAL_StatusTypeDef units_ack = HAL_ERROR, exp_ack = HAL_ERROR;
-        bool verified = false;
-        if (safe)
-        {
-            /* Do not rewrite an already correct value. */
-            if (previous_exp == 0xFDU) exp_ack = HAL_OK;
-            else if (CAN_Driver_ArmCSPPeriodWrite(axis->node_id, 2U, 0xFDU))
-            {
-                exp_ack = CANopen_SDO_Write8Confirmed(axis->node_id, 0x60C2U,
-                                                        2U, 0xFDU, 500U);
-                CAN_Driver_CancelCSPPeriodWrite();
-            }
-            if (exp_ack == HAL_OK)
-            {
-                if (previous_units == 20U) units_ack = HAL_OK;
-                else if (CAN_Driver_ArmCSPPeriodWrite(axis->node_id, 1U, 20U))
-                {
-                    units_ack = CANopen_SDO_Write8Confirmed(axis->node_id,
-                                          0x60C2U, 1U, 20U, 500U);
-                    CAN_Driver_CancelCSPPeriodWrite();
-                }
-            }
-            verified = units_ack == HAL_OK && exp_ack == HAL_OK &&
-                CANopen_ReadU8(axis->node_id, 0x60C2U, 1U, &new_units, 500U) == HAL_OK &&
-                CANopen_ReadU8(axis->node_id, 0x60C2U, 2U, &new_exp, 500U) == HAL_OK &&
-                new_units == 20U && new_exp == 0xFDU &&
-                CANopen_ReadStatusword(axis->node_id, &sw, 500U) == HAL_OK &&
-                CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED;
-        }
-        CAN_Driver_CancelCSPPeriodWrite();
-        char msg[260];
-        int len = snprintf(msg, sizeof(msg),
-            "CSP PERIOD SET | axis=%c node=%u safe=%u old=%u/%d "
-            "exp_ack=%d units_ack=%d new=%u/%d verified=%u "
-            "NO_ENABLE NO_MOTION\r\n",
-            axis_char, (unsigned)axis->node_id, (unsigned)safe,
-            (unsigned)previous_units, (int)(int8_t)previous_exp,
-            (int)exp_ack, (int)units_ack, (unsigned)new_units,
-            (int)(int8_t)new_exp, (unsigned)verified);
-        if (len > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg)-1), HAL_MAX_DELAY);
-#else
-        const char *msg = "CSP PERIOD BLOCKED | dedicated CONFIG build required; NO_WRITE NO_MOTION\r\n";
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), HAL_MAX_DELAY);
-#endif
-        return;
-    }
-    /* No CSP write/enable/streaming path exists in this stage.  In particular,
-     * do not allow a 100-unit request to bypass the unconfirmed X window. */
-
-    /* CSP X HOLD: read-only preflight.
-     * No mode changes, SYNC, target streaming or motor enable.
-     */
-    if (strcmp(cmd, "csp x hold") == 0)
-    {
-        uint32_t supported = 0U;
-        uint32_t actual_raw = 0U;
-        uint32_t target_raw = 0U;
-        uint8_t units = 0U;
-        uint8_t exponent = 0U;
-        uint16_t sw = 0U;
-
-        bool reads_ok =
-            CANopen_ReadU32(1U, 0x6502U, 0U,
-                            &supported, 500U) == HAL_OK &&
-            CANopen_ReadU8(1U, 0x60C2U, 1U,
-                           &units, 500U) == HAL_OK &&
-            CANopen_ReadU8(1U, 0x60C2U, 2U,
-                           &exponent, 500U) == HAL_OK &&
-            CANopen_ReadU32(1U, 0x6064U, 0U,
-                            &actual_raw, 500U) == HAL_OK &&
-            CANopen_ReadU32(1U, 0x607AU, 0U,
-                            &target_raw, 500U) == HAL_OK &&
-            CANopen_ReadStatusword(1U, &sw, 500U) == HAL_OK;
-
-        bool config_ok =
-            reads_ok &&
-            (supported & (1UL << 7)) != 0U &&
-            units == 20U &&
-            (int8_t)exponent == -3;
-
-        bool disabled =
-            reads_ok &&
-            CIA402_DecodeState(sw) ==
-                CIA402_STATE_SWITCH_ON_DISABLED;
-
-        bool safe =
-            config_ok &&
-            disabled &&
-            !motion_armed &&
-            !axis_x.safety_gate_ok &&
-            Motion_GetAuthState(&axis_x) ==
-                MOTION_AUTH_DISABLED &&
-            axis_x.nmt_state == 0x7FU;
-
-        char msg[280];
-
-        int len = snprintf(msg, sizeof(msg),
-            "CSP X HOLD PREFLIGHT | "
-            "reads=%u config=%u disabled=%u "
-            "safe=%u actual=%ld stored=%ld "
-            "nmt=0x%02X "
-            "HOLD_IMPLEMENTED=0 "
-            "BLOCKED NO_WRITE NO_ENABLE NO_MOTION\r\n",
-            (unsigned)reads_ok,
-            (unsigned)config_ok,
-            (unsigned)disabled,
-            (unsigned)safe,
-            (long)(int32_t)actual_raw,
-            (long)(int32_t)target_raw,
-            (unsigned)axis_x.nmt_state);
-
-        if (len > 0)
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                (uint16_t)((len < (int)sizeof(msg)) ?
-                            len : (int)sizeof(msg) - 1),
-                HAL_MAX_DELAY);
-
-        return;
-    }
-
-    /* Z preparation PREVIEW ONLY. Never writes an SDO or enables a drive.
-     * This diagnostic is usable with both actuation and Z locked. */
-    if (strcmp(cmd, "zprep") == 0)
-    {
-        uint16_t sw = 0U;
-        uint32_t actual = 0U, target = 0U, vel = 0U;
-        uint32_t limit_min = 0U, limit_max = 0U;
-        const bool ok_sw = CANopen_ReadStatusword(3U, &sw, 500U) == HAL_OK;
-        const bool ok_actual = CANopen_ReadU32(3U, 0x6064U, 0U, &actual, 500U) == HAL_OK;
-        const bool ok_target = CANopen_ReadU32(3U, 0x607AU, 0U, &target, 500U) == HAL_OK;
-        const bool ok_vel = CANopen_ReadU32(3U, 0x60FFU, 0U, &vel, 500U) == HAL_OK;
-        const bool ok_min = CANopen_ReadU32(3U, 0x607DU, 1U, &limit_min, 500U) == HAL_OK;
-        const bool ok_max = CANopen_ReadU32(3U, 0x607DU, 2U, &limit_max, 500U) == HAL_OK;
-        const bool disabled = ok_sw &&
-            CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED;
-        const bool no_limits = ok_min && ok_max && limit_min == 0U && limit_max == 0U;
-        char msg[260];
-        int len = snprintf(msg, sizeof(msg),
-            "ZPREP REVIEW | reads=%u sw=0x%04X disabled=%u actual=%ld "
-            "target=%ld vel=%ld limits=[%ld,%ld] DRIVE_LIMITS=%s "
-            "window=%u ACTUATION=%u BLOCKED NO_WRITE NO_MOTION\r\n",
-            (unsigned)(ok_sw && ok_actual && ok_target && ok_vel && ok_min && ok_max),
-            (unsigned)sw, (unsigned)disabled, (long)(int32_t)actual,
-            (long)(int32_t)target, (long)(int32_t)vel,
-            (long)(int32_t)limit_min, (long)(int32_t)limit_max,
-            no_limits ? "OFF" : ((ok_min && ok_max) ? "PRESENT" : "UNREADABLE"),
-            (unsigned)LAB_Z_WINDOW_CONFIRMED, (unsigned)LAB_ACTUATION_APPROVED);
-        if (len > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg)-1), HAL_MAX_DELAY);
-        return;
-    }
-    /* Z preparation is separate from motion authorization. PRE-OP only.
-     * Physical load support and torque inhibition are external prerequisites. */
-    if (strcmp(cmd, "zprep disable") == 0 || strcmp(cmd, "zprep commit") == 0)
-    {
-#if (LAB_Z_PREP_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U) && \
-    (LAB_Z_WINDOW_CONFIRMED == 1U) && (CAN_TX_LEVEL == CAN_TX_LEVEL_MOTION)
-        const bool disable = strcmp(cmd, "zprep disable") == 0;
-        uint16_t sw = 0U, cw = 0U;
-        uint32_t p = 0U, lo = 0U, hi = 0U, target = 0U, vel = 0U;
-        unsigned stage = 0U;
-        bool attempted = false, verified = false;
-        axis_z.bench_reference_validated = false;
-        if (disable) ref_observation_valid[1] = false;
-        bool safe = Console_ZPrepStationary(disable, &p, &sw);
-        if (safe && disable)
-        {
-            stage = 1U;
-            if (CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED)
-                verified = true;
-            else if (CAN_Driver_ArmZPrepWrite(0x6040U, 0U, 0U))
-            {
-                attempted = true;
-                HAL_StatusTypeDef ack = CANopen_SDO_Write16Confirmed(3U, 0x6040U, 0U, 0U, 500U);
-                CAN_Driver_CancelZPrepWrite();
-                HAL_Delay(50U);
-                uint32_t p_after = 0U;
-                verified = ack == HAL_OK &&
-                    Console_ZPrepStationary(false, &p_after, &sw) && p_after == p &&
-                    CANopen_ReadU16(3U, 0x6040U, 0U, &cw, 500U) == HAL_OK && cw == 0U;
-            }
-        }
-        else if (safe && !disable)
-        {
-            stage = 2U;
-            safe = ref_observation_valid[1] && (int32_t)p == ref_observed_position[1] &&
-                CANopen_ReadU16(3U, 0x6040U, 0U, &cw, 500U) == HAL_OK &&
-                (cw & 0x0010U) == 0U &&
-                CANopen_ReadU32(3U, 0x607DU, 1U, &lo, 500U) == HAL_OK &&
-                CANopen_ReadU32(3U, 0x607DU, 2U, &hi, 500U) == HAL_OK;
-            const bool limits_off = lo == 0U && hi == 0U;
-            const bool limits_match = (int32_t)lo == LAB_Z_BENCH_MIN && (int32_t)hi == LAB_Z_BENCH_MAX;
-            /* Never overwrite different existing or partially configured limits. */
-            if (safe && (limits_off || limits_match))
-            {
-                stage = 3U;
-                safe = Console_ZPrepWrite32(0x60FFU, 0U, 0U, p, &attempted);
-                if (safe) { stage = 4U; safe = Console_ZPrepWrite32(0x607AU, 0U, p, p, &attempted); }
-                if (safe && limits_off)
-                {
-                    stage = 5U;
-                    safe = Console_ZPrepWrite32(0x607DU, 2U, (uint32_t)(int32_t)LAB_Z_BENCH_MAX, p, &attempted);
-                    if (safe) { stage = 6U; safe = Console_ZPrepWrite32(0x607DU, 1U, (uint32_t)(int32_t)LAB_Z_BENCH_MIN, p, &attempted); }
-                }
-                if (safe)
-                {
-                    stage = 7U;
-                    uint32_t p_after = 0U;
-                    verified = CANopen_ReadU32(3U, 0x607AU, 0U, &target, 500U) == HAL_OK && target == p &&
-                        CANopen_ReadU32(3U, 0x60FFU, 0U, &vel, 500U) == HAL_OK && vel == 0U &&
-                        CANopen_ReadU32(3U, 0x607DU, 1U, &lo, 500U) == HAL_OK && (int32_t)lo == LAB_Z_BENCH_MIN &&
-                        CANopen_ReadU32(3U, 0x607DU, 2U, &hi, 500U) == HAL_OK && (int32_t)hi == LAB_Z_BENCH_MAX &&
-                        Console_ZPrepStationary(false, &p_after, &sw) && p_after == p;
-                }
-            }
-        }
-        CAN_Driver_CancelZPrepWrite();
-        if (!verified) ref_observation_valid[1] = false;
-        char msg[280];
-        int len = snprintf(msg, sizeof(msg),
-            "ZPREP %s | stage=%u attempted=%u sw=0x%04X actual=%ld target=%ld vel=%ld limits=[%ld,%ld] VERIFIED=%u UNCERTAIN=%u ACTUATION=0\r\n",
-            disable ? "DISABLE" : "COMMIT", stage, (unsigned)attempted, (unsigned)sw,
-            (long)(int32_t)p, (long)(int32_t)target, (long)(int32_t)vel,
-            (long)(int32_t)lo, (long)(int32_t)hi, (unsigned)verified,
-            (unsigned)(attempted && !verified));
-        if (len > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg)-1), HAL_MAX_DELAY);
-#else
-        const char *msg = "ZPREP BLOCKED | build/window/actuation gate; NO_WRITE NO_MOTION\r\n";
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), HAL_MAX_DELAY);
-#endif
         return;
     }
     /* Read the actual RPDO and TPDO maps rather than trusting default layouts. */
@@ -1726,63 +1350,122 @@ void Console_HandleCommand(const char *cmd)
         }
         return;
     }
-    if (strncmp(cmd, "pdo type ", 9) == 0)
+	if (strcmp(cmd, "tx diag") == 0)
+	{
+	    can_driver_tx_diag_t diag = {0};
+	    char msg[240];
+
+	    if (CAN_Driver_GetLastTxFailure(&diag))
+	    {
+	        snprintf(
+	            msg,
+	            sizeof(msg),
+	            "CAN TX FAIL | t=%lu id=0x%03lX "
+	            "dlc=%lu free_mb=%lu herr=0x%08lX "
+	            "state=%lu policy_ok=%lu hal=%lu count=%lu\r\n",
+	            (unsigned long)diag.timestamp,
+	            (unsigned long)diag.cob_id,
+	            (unsigned long)diag.dlc,
+	            (unsigned long)diag.free_mb,
+	            (unsigned long)diag.herr,
+	            (unsigned long)diag.can_state,
+	            (unsigned long)diag.policy_ok,
+	            (unsigned long)diag.hal_status,
+                (unsigned long)diag.failure_count
+	        );
+	    }
+	    else
+	    {
+	        snprintf(
+	            msg,
+	            sizeof(msg),
+	            "CAN TX DIAG | NO FAILURE RECORDED\r\n"
+	        );
+	    }
+
+	    HAL_UART_Transmit(
+	        &huart3,
+	        (uint8_t *)msg,
+	        (uint16_t)strlen(msg),
+	        100U
+	    );
+
+	    return;
+	}
+    if (strcmp(cmd, "scaling x") == 0)
     {
-        char axis_char = 0, extra = 0;
-        unsigned int pdo = 0U, type = 0U;
-        const bool parsed = sscanf(cmd, "pdo type %c %u %u %c",
-                                   &axis_char, &pdo, &type, &extra) == 3 &&
-            (axis_char == 'x' || axis_char == 'z') &&
-            (pdo == 1U || pdo == 2U) && (type == 1U || type == 255U);
-        if (!parsed)
-        {
-            const char *msg = "PDO TYPE | usage: pdo type x|z 1|2 1|255; NO_WRITE\r\n";
-            HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), HAL_MAX_DELAY);
-            return;
-        }
-#if (LAB_PDO_TYPE_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U) && \
-    (CAN_TX_LEVEL == CAN_TX_LEVEL_CONFIG)
-        axis_t *a = axis_char == 'x' ? &axis_x : &axis_z;
-        const uint16_t index = (uint16_t)(0x1400U + (pdo - 1U));
-        uint16_t sw = 0U;
-        uint8_t old_type = 0U, new_type = 0U;
-        const bool safe = !motion_armed && !a->safety_gate_ok &&
-            Motion_GetAuthState(a) == MOTION_AUTH_DISABLED &&
-            a->nmt_state == 0x7FU &&
-            CANopen_ReadStatusword(a->node_id, &sw, 500U) == HAL_OK &&
-            CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
-            CANopen_ReadU8(a->node_id, index, 2U, &old_type, 500U) == HAL_OK;
-        HAL_StatusTypeDef written = HAL_ERROR;
-        bool verified = false;
-        if (safe)
-        {
-            written = CANopen_SDO_Write8Confirmed(a->node_id, index, 2U,
-                                                   (uint8_t)type, 500U);
-            verified = CANopen_ReadU8(a->node_id, index, 2U,
-                                       &new_type, 500U) == HAL_OK &&
-                written == HAL_OK && new_type == type &&
-                CANopen_ReadStatusword(a->node_id, &sw, 500U) == HAL_OK &&
-                CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED;
-        }
-        char msg[190];
-        int len = snprintf(msg, sizeof(msg),
-            "PDO TYPE | node=%u rpdo=%u previous=%u requested=%u ack=%d "
-            "readback=%u verified=%u NO_MOTION\r\n",
-            (unsigned)a->node_id, pdo, (unsigned)old_type, type,
-            (int)written, (unsigned)new_type, (unsigned)verified);
-        if (len > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg)-1), HAL_MAX_DELAY);
-#else
-        const char *msg = "PDO TYPE BLOCKED | dedicated configuration build required; NO_WRITE\r\n";
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), HAL_MAX_DELAY);
-#endif
+        Console_PrintScaling(axis_x.node_id);
         return;
     }
-    /* Bench X timed Halt: distinct from the blocking move x path.
-     * The normal build rejects it before any motor command can be issued. */
+
+    if (strcmp(cmd, "scaling z") == 0)
+    {
+        Console_PrintScaling(axis_z.node_id);
+        return;
+    }
+    else if (strcmp(cmd, "x stop feedback") == 0)
+    {
+        /* READ ONLY. Does not send Halt, Quick Stop, or an enable command. */
+        motion_x_stop_report_t sample;
+        bool ok = Motion_XReadStopFeedback(&sample);
+        char msg[230];
+        int len = snprintf(msg, sizeof(msg),
+            "X STOP FEEDBACK | reads=%u sw=%04X vel=%ld pos1=%ld "
+            "pos2=%ld vel_zero=%u stable=%u bit10=%u "
+            "STOP_VERIFIED=0 NO_WRITE NO_MOTION\r\n",
+            (unsigned)ok, (unsigned)sample.statusword,
+            (long)sample.velocity, (long)sample.position_first,
+            (long)sample.position_second,
+            (unsigned)sample.velocity_near_zero,
+            (unsigned)sample.position_stable,
+            (unsigned)sample.status_bit10);
+        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
+                          (uint16_t)len, HAL_MAX_DELAY);
+        return;
+    }
+    else if (strcmp(cmd, "halt x") == 0 ||
+             strcmp(cmd, "halt z") == 0)
+    {
+        axis_t *axis =
+            (strcmp(cmd, "halt x") == 0)
+            ? &axis_x : &axis_z;
+
+        /* Stop requests do not require arming. Motion_HaltAxis checks feedback. */
+        motion_result_t result = Motion_HaltAxis(axis);
+
+        char msg[100];
+        int len = snprintf(
+            msg,
+            sizeof(msg),
+            "HALT | Node=%u | result=%d\r\n",
+            axis->node_id,
+            (int)result
+        );
+
+        HAL_UART_Transmit(
+            &huart3,
+            (uint8_t *)msg,
+            len,
+            HAL_MAX_DELAY
+        );
+        {
+            motion_x_stop_report_t stop = axis==&axis_x?Motion_GetLastXStopReport():Motion_GetLastZStopReport();
+            char detail[180];
+            int n = snprintf(detail, sizeof(detail),
+                "%c STOP RESULT | halt=%u quick_stop=%u quick_tx=%u "
+                "verified=%u feedback=%u NO_ESTOP_CLAIM\r\n",
+                axis==&axis_x?'X':'Z', (unsigned)stop.halt_attempted,
+                (unsigned)stop.quick_stop_attempted,
+                (unsigned)stop.quick_stop_tx_ok,
+                (unsigned)stop.stop_verified,
+                (unsigned)stop.feedback_ok);
+            HAL_UART_Transmit(&huart3, (uint8_t *)detail,
+                              (uint16_t)n, HAL_MAX_DELAY);
+        }
+        return;
+    }
     if (strncmp(cmd, "halttest ", 9) == 0)
     {
-#if (LAB_X_HALTTEST_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 1U)
         long d = 0L, wait = 0L;
         char extra = '\0';
         if (sscanf(cmd, "halttest x %ld %ld %c", &d, &wait, &extra) != 2 ||
@@ -1826,15 +1509,8 @@ void Console_HandleCommand(const char *cmd)
             (unsigned long)(r.stop_done_ms-r.start_ms));
         if (n > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
             (uint16_t)((n < (int)sizeof(msg)) ? n : (int)sizeof(msg)-1), HAL_MAX_DELAY);
-#else
-        const char *msg = "HALTTEST X BLOCKED | LAB_X_HALTTEST_ENABLE=0; NO_WRITE NO_MOTION\r\n";
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
-#endif
         return;
     }
-    /* A read-only feasibility preview for coordinated profile-position moves.
-     * This is intentionally NOT a move implementation. Z stop/feedback must be
-     * validated before dual-axis CAN writes can be authorized. */
     if (strncmp(cmd, "move xz ", 8) == 0)
     {
         long dx = 0L, dz = 0L;
@@ -1885,19 +1561,18 @@ void Console_HandleCommand(const char *cmd)
                 (unsigned)sw, (long)(int32_t)pos, (long)(int32_t)stored,
                 (long)requested, (unsigned)reference, (unsigned)window,
                 (unsigned)drive_limits, (long)(int32_t)min_raw,
-                (long)(int32_t)max_raw, (unsigned)LAB_ACTUATION_APPROVED);
+                (long)(int32_t)max_raw, (unsigned)Motion_IsPermitted(a));
             if (n > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
                 (uint16_t)((n < (int)sizeof(msg)) ? n : (int)sizeof(msg)-1),
                 HAL_MAX_DELAY);
         }
-#if (LAB_XZ_COORDINATED_ENABLE == 1U)
         motion_xz_report_t r;
         motion_result_t outcome = Motion_ProfilePositionXZ((int32_t)dx, (int32_t)dz,
             MOTION_LAB_MAX_VELOCITY, 5000U, &r);
         char result_msg[280];
         int n = snprintf(result_msg, sizeof(result_msg),
             "XZ EXPERIMENT | result=%d stage=%u HAL=%d X=%ld/%ld Z=%ld/%ld "
-            "samples=%u,%u halt_req=%u,%u stop_verified=%u,%u Z_STOP_UNVERIFIED\r\n",
+            "samples=%u,%u halt_req=%u,%u stop_verified=%u,%u STOP_NOT_SAFETY_RATED\r\n",
             (int)outcome, (unsigned)r.stage, (int)r.hal_status,
             (long)r.x_position, (long)r.x_target,
             (long)r.z_position, (long)r.z_target,
@@ -1906,748 +1581,6 @@ void Console_HandleCommand(const char *cmd)
             (unsigned)r.x_stop_observed, (unsigned)r.z_stop_observed);
         if (n > 0) HAL_UART_Transmit(&huart3, (uint8_t *)result_msg,
             (uint16_t)((n < (int)sizeof(result_msg)) ? n : (int)sizeof(result_msg)-1), HAL_MAX_DELAY);
-#else
-        const char *blocked =
-            "XZ MOVE BLOCKED | LAB_XZ_COORDINATED_ENABLE=0; NO_WRITE NO_MOTION\r\n";
-        HAL_UART_Transmit(&huart3, (uint8_t *)blocked,
-                          (uint16_t)strlen(blocked), HAL_MAX_DELAY);
-#endif
-        return;
-    }
-    if (strncmp(cmd, "movesync ", 9) == 0)
-    {
-        /* Read-only SYNC readiness report. Never sends setpoints or SYNC.
-         * A type-1 PDO does not by itself prove deterministic motion: TX
-         * completion, per-cycle TPDO freshness, and a verified dual stop are
-         * also required. Inspect live configuration, not cached assumptions. */
-        long dx = 0L, dz = 0L;
-        char extra = '\0';
-        if (sscanf(cmd, "movesync %ld %ld %c", &dx, &dz, &extra) != 2 ||
-            dx == 0L || dz == 0L ||
-            dx < -(long)MOTION_LAB_MAX_DELTA ||
-            dx > (long)MOTION_LAB_MAX_DELTA ||
-            dz < -(long)MOTION_LAB_MAX_DELTA ||
-            dz > (long)MOTION_LAB_MAX_DELTA)
-        {
-            const char *msg = "MOVESYNC REJECTED | syntax: movesync <dx> <dz>, bounded nonzero deltas; NO_WRITE NO_MOTION\r\n";
-            HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), HAL_MAX_DELAY);
-            return;
-        }
-        axis_t *axes[2] = { &axis_x, &axis_z };
-        const long deltas[2] = { dx, dz };
-        bool all_ready = true;
-        for (unsigned i = 0U; i < 2U; ++i)
-        {
-            axis_t *a = axes[i];
-            uint32_t actual_raw = 0U, stored_raw = 0U;
-            uint32_t min_raw = 0U, max_raw = 0U;
-            uint8_t rpdo1_type = 0xFFU, rpdo2_type = 0xFFU;
-            uint8_t tpdo2_type = 0xFFU;
-            HAL_StatusTypeDef h1 = CANopen_ReadU8(a->node_id, 0x1400U, 2U, &rpdo1_type, 200U);
-            HAL_StatusTypeDef h2 = CANopen_ReadU8(a->node_id, 0x1401U, 2U, &rpdo2_type, 200U);
-            HAL_StatusTypeDef h3 = CANopen_ReadU8(a->node_id, 0x1801U, 2U, &tpdo2_type, 200U);
-            HAL_StatusTypeDef hp = CANopen_ReadU32(a->node_id, 0x6064U, 0U, &actual_raw, 200U);
-            HAL_StatusTypeDef ht = CANopen_ReadU32(a->node_id, 0x607AU, 0U, &stored_raw, 200U);
-            HAL_StatusTypeDef hmin = CANopen_ReadU32(a->node_id, 0x607DU, 1U, &min_raw, 200U);
-            HAL_StatusTypeDef hmax = CANopen_ReadU32(a->node_id, 0x607DU, 2U, &max_raw, 200U);
-            bool reads_ok = (h1 == HAL_OK && h2 == HAL_OK && h3 == HAL_OK &&
-                hp == HAL_OK && ht == HAL_OK && hmin == HAL_OK && hmax == HAL_OK);
-            int32_t actual = (int32_t)actual_raw;
-            int64_t target64 = (int64_t)actual + (int64_t)deltas[i];
-            bool fits_i32 = target64 >= INT32_MIN && target64 <= INT32_MAX;
-            bool window_ok = reads_ok && fits_i32 &&
-                Motion_BenchWindowContains(a, actual) &&
-                Motion_BenchWindowContains(a, (int32_t)target64);
-            bool drive_limits_off = (i == 1U && min_raw == 0U && max_raw == 0U);
-            bool limits_ok = reads_ok && fits_i32 &&
-                (drive_limits_off ||
-                 ((int32_t)min_raw < (int32_t)max_raw &&
-                  actual >= (int32_t)min_raw && actual <= (int32_t)max_raw &&
-                  target64 >= (int64_t)(int32_t)min_raw &&
-                  target64 <= (int64_t)(int32_t)max_raw));
-            bool synced_types = reads_ok && rpdo1_type == 1U &&
-                rpdo2_type == 1U && tpdo2_type == 1U;
-            uint32_t now_ms = HAL_GetTick();
-            uint32_t feedback_age = now_ms - a->tpdo2_last_seen_ms;
-            bool feedback_fresh = (a->tpdo2_last_seen_ms != 0U &&
-                feedback_age <= SYNC_GROUP_FEEDBACK_TIMEOUT_MS);
-            bool ref_ok = a->bench_reference_validated;
-            bool ready = synced_types && window_ok && limits_ok && ref_ok &&
-                feedback_fresh && a->nmt_state == 0x05U;
-            if (!ready) all_ready = false;
-            char msg[320];
-            int n = snprintf(msg, sizeof(msg),
-                "MOVESYNC PRECHECK | axis=%c reads=%u rpdo1=%u rpdo2=%u tpdo2=%u "
-                "type1=%u pos=%ld stored=%ld requested=%ld ref=%u window=%u "
-                "limits=%u DRIVE_LIMITS=%s tpdo_age_ms=%lu tpdo_fresh=%u "
-                "nmt=0x%02X ready=%u NO_WRITE NO_MOTION\r\n",
-                i == 0U ? 'X' : 'Z', (unsigned)reads_ok,
-                (unsigned)rpdo1_type, (unsigned)rpdo2_type, (unsigned)tpdo2_type,
-                (unsigned)synced_types, (long)actual, (long)(int32_t)stored_raw,
-                (long)(fits_i32 ? target64 : 0), (unsigned)ref_ok,
-                (unsigned)window_ok, (unsigned)limits_ok,
-                drive_limits_off ? "OFF" : "ON", (unsigned long)feedback_age,
-                (unsigned)feedback_fresh, (unsigned)a->nmt_state,
-                (unsigned)ready);
-            if (n > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-                (uint16_t)((n < (int)sizeof(msg)) ? n : (int)sizeof(msg)-1), HAL_MAX_DELAY);
-        }
-        char msg[180];
-        int n = snprintf(msg, sizeof(msg),
-            "MOVESYNC BLOCKED | readiness=%u SYNC_TX_ORDER_AND_PER_CYCLE_FEEDBACK_NOT_IMPLEMENTED; NO_WRITE NO_MOTION\r\n",
-            (unsigned)all_ready);
-        if (n > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-            (uint16_t)((n < (int)sizeof(msg)) ? n : (int)sizeof(msg)-1), HAL_MAX_DELAY);
-        return;
-    }
-    if (strcmp(cmd, "x homing stage2") == 0)
-    {
-        Console_XHomingStage2();
-        return;
-    }
-    if (strcmp(cmd, "x homing preflight") == 0)
-    {
-        Console_XHomingPreflight();
-        return;
-    }
-    if (strcmp(cmd, "home x") == 0)
-    {
-        /* Intentional hard stop: no CAN transmissions, no enable and no
-         * homing flag changes. A separate audited implementation is required. */
-        const char *msg =
-            "X HOME BLOCKED | NOT IMPLEMENTED; NO WRITE, NO ENABLE, NO MOTION\r\n";
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-                          (uint16_t)strlen(msg), HAL_MAX_DELAY);
-        return;
-    }
-    if (strcmp(cmd, "x target reconcile") == 0)
-    {
-#if (LAB_X_TARGET_RECONCILE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U)
-        uint16_t sw = 0U;
-        uint8_t mode = 0U;
-        uint16_t controlword = 0U;
-        uint32_t pos_a = 0U, pos_b = 0U;
-        uint32_t min_raw = 0U, max_raw = 0U, target_raw = 0U;
-        HAL_StatusTypeDef write_result = HAL_ERROR;
-        HAL_StatusTypeDef readback_result = HAL_ERROR;
-        bool write_attempted = false;
-        bool post_safe = false;
-        /* The first pass is read-only: no motor command is generated. */
-        bool safe = !motion_armed &&
-            Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
-            !axis_x.safety_gate_ok && axis_x.nmt_state == 0x05U &&
-            CANopen_ReadStatusword(1U, &sw, 500U) == HAL_OK &&
-            CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
-            (sw & 0x0008U) == 0U &&
-            CANopen_ReadU8(1U, 0x6061U, 0U, &mode, 500U) == HAL_OK &&
-            mode == 3U &&
-            CANopen_ReadU16(1U, 0x6040U, 0U, &controlword, 500U) == HAL_OK &&
-            (controlword & 0x0010U) == 0U &&
-            CANopen_ReadU32(1U, 0x6064U, 0U, &pos_a, 500U) == HAL_OK &&
-            CANopen_ReadU32(1U, 0x607DU, 1U, &min_raw, 500U) == HAL_OK &&
-            CANopen_ReadU32(1U, 0x607DU, 2U, &max_raw, 500U) == HAL_OK;
-        if (safe)
-        {
-            HAL_Delay(50U);
-            safe = CANopen_ReadU32(1U, 0x6064U, 0U, &pos_b, 500U) == HAL_OK;
-        }
-        int64_t drift = (int64_t)(int32_t)pos_b - (int64_t)(int32_t)pos_a;
-        safe = safe && drift >= -1 && drift <= 1 &&
-            (int32_t)min_raw < (int32_t)max_raw &&
-            (int32_t)pos_b >= (int32_t)min_raw &&
-            (int32_t)pos_b <= (int32_t)max_raw;
-        if (safe)
-        {
-            /* Recheck drive state immediately before arming the one-shot
-             * download; a previous read does not guarantee current state. */
-            safe = !motion_armed &&
-                Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
-                !axis_x.safety_gate_ok && axis_x.nmt_state == 0x05U &&
-                CANopen_ReadStatusword(1U, &sw, 500U) == HAL_OK &&
-                CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
-                (sw & 0x0008U) == 0U &&
-                CANopen_ReadU8(1U, 0x6061U, 0U, &mode, 500U) == HAL_OK &&
-                mode == 3U &&
-                CANopen_ReadU16(1U, 0x6040U, 0U, &controlword, 500U) == HAL_OK &&
-                (controlword & 0x0010U) == 0U;
-        }
-        if (safe)
-        {
-            /* Console is the sole SDO transaction owner during this command.
-             * This does not provide general cross-task SDO serialization. */
-            can_driver_rx_frame_t discarded;
-            while (CAN_Driver_PopSDOResponse(&discarded)) {}
-            if (CAN_Driver_ArmXTargetWrite(pos_b))
-            {
-                write_attempted = true;
-                write_result = CANopen_SDO_Write32Confirmed(
-                    1U, 0x607AU, 0U, pos_b, 500U);
-            }
-            CAN_Driver_CancelXTargetWrite();
-
-            /* Even after a timeout, a write may have reached the drive.
-             * Read back whenever transmission was attempted; do not retry. */
-            if (write_attempted)
-            {
-                can_driver_rx_frame_t stale;
-                while (CAN_Driver_PopSDOResponse(&stale)) {}
-                readback_result = CANopen_ReadU32(
-                    1U, 0x607AU, 0U, &target_raw, 500U);
-                post_safe = CANopen_ReadStatusword(1U, &sw, 500U) == HAL_OK &&
-                    CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
-                    (sw & 0x0008U) == 0U &&
-                    CANopen_ReadU8(1U, 0x6061U, 0U, &mode, 500U) == HAL_OK &&
-                    mode == 3U &&
-                    !motion_armed &&
-                    Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
-                    !axis_x.safety_gate_ok;
-            }
-        }
-        /* Report VERIFIED only when acknowledgment, readback, and subsequent
-         * disabled-state observation all agree. Timeout is never success. */
-        bool verified = safe && write_attempted && write_result == HAL_OK &&
-                        readback_result == HAL_OK && target_raw == pos_b &&
-                        post_safe;
-        bool uncertain = write_attempted && !verified;
-        char msg[240];
-        int len = snprintf(msg, sizeof(msg),
-            "X TARGET RECONCILE | checks=%u attempted=%u write=%d "
-            "readback=%d actual=%ld target=%ld post_disabled=%u "
-            "verified=%u uncertain=%u ACTUATION=0\r\n",
-            (unsigned)safe, (unsigned)write_attempted,
-            (int)write_result, (int)readback_result,
-            (long)(int32_t)pos_b, (long)(int32_t)target_raw,
-            (unsigned)post_safe, (unsigned)verified, (unsigned)uncertain);
-        if (len > 0)
-            HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-                (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg) - 1),
-                HAL_MAX_DELAY);
-#else
-        const char *msg =
-            "X TARGET RECONCILE BLOCKED | compiled off; NO WRITE, NO MOTION\r\n";
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
-#endif
-        return;
-    }
-    if (strcmp(cmd, "x first motion audit") == 0)
-    {
-        uint16_t sw = 0U;
-        uint8_t mode = 0U;
-        uint32_t actual = 0U, target = 0U;
-        const bool ok =
-            CANopen_ReadStatusword(1U, &sw, 500U) == HAL_OK &&
-            CANopen_ReadU8(1U, 0x6061U, 0U, &mode, 500U) == HAL_OK &&
-            CANopen_ReadU32(1U, 0x6064U, 0U, &actual, 500U) == HAL_OK &&
-            CANopen_ReadU32(1U, 0x607AU, 0U, &target, 500U) == HAL_OK;
-        const int64_t difference = (int64_t)(int32_t)target -
-                                   (int64_t)(int32_t)actual;
-        const bool match = ok && difference >= -1 && difference <= 1;
-        const bool disabled = ok &&
-            CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED;
-        const bool in_window = ok &&
-            Motion_XBenchWindowContains((int32_t)actual) &&
-            Motion_XBenchWindowContains((int32_t)target);
-        char msg[250];
-        int len = snprintf(msg, sizeof(msg),
-            "X FIRST MOTION AUDIT | reads=%u nmt=%02X disabled=%u "
-            "mode=%u actual=%ld target=%ld match=%u "
-            "window_confirmed=%u window=[%ld,%ld] in_window=%u "
-            "homed=%u ref=%u actuation=%u NO_WRITE NO_MOTION\r\n",
-            (unsigned)ok, (unsigned)axis_x.nmt_state,
-            (unsigned)disabled, (unsigned)mode,
-            (long)(int32_t)actual, (long)(int32_t)target,
-            (unsigned)match, (unsigned)LAB_X_BENCH_WINDOW_CONFIRMED,
-            (long)LAB_X_BENCH_MIN, (long)LAB_X_BENCH_MAX,
-            (unsigned)in_window, (unsigned)axis_x.homed,
-            (unsigned)axis_x.bench_reference_validated,
-            (unsigned)(LAB_ACTUATION_APPROVED != 0U));
-        if (len > 0)
-            HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-                (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg)-1),
-                HAL_MAX_DELAY);
-        return;
-    }
-    if (strcmp(cmd, "x ref capture") == 0 ||
-        strcmp(cmd, "x ref verify") == 0 ||
-        strcmp(cmd, "x ref status") == 0 ||
-        strcmp(cmd, "x ref clear") == 0 ||
-        strcmp(cmd, "z ref capture") == 0 ||
-        strcmp(cmd, "z ref verify") == 0 ||
-        strcmp(cmd, "z ref status") == 0 ||
-        strcmp(cmd, "z ref clear") == 0)
-    {
-        Console_AxisRefObservation(cmd, (cmd[0] == 'x') ? &axis_x : &axis_z);
-        return;
-    }
-    if (strcmp(cmd, "x preflight") == 0)
-    {
-        Console_XPreflight();
-        return;
-    }
-
-	if (strcmp(cmd, "auth status") == 0)
-	{
-	    char msg[120];
-
-	    int len = snprintf(
-	        msg,
-	        sizeof(msg),
-	        "AUTH STATUS | X=%d | Z=%d | Armed=%d | XGate=%d | ZGate=%d\r\n",
-	        (int)Motion_GetAuthState(&axis_x),
-	        (int)Motion_GetAuthState(&axis_z),
-	        (int)motion_armed,
-	        (int)axis_x.safety_gate_ok,
-	        (int)axis_z.safety_gate_ok
-	    );
-
-	    HAL_UART_Transmit(
-	        &huart3,
-	        (uint8_t *)msg,
-	        (uint16_t)len,
-	        HAL_MAX_DELAY
-	    );
-	    return;
-	}
-	if (strcmp(cmd, "tx mailbox test") == 0)
-	{
-	    if (hcan1.Init.Mode != CAN_MODE_LOOPBACK)
-	    {
-	        const char *msg =
-	            "MAILBOX TEST BLOCKED | LOOPBACK REQUIRED\r\n";
-
-	        HAL_UART_Transmit(
-	            &huart3,
-	            (uint8_t *)msg,
-	            (uint16_t)strlen(msg),
-	            100U
-	        );
-	        return;
-	    }
-
-	    CAN_TxHeaderTypeDef header = {0};
-	    uint8_t data[8] = {0};
-	    uint32_t mailbox = 0U;
-
-	    uint32_t free_before[4] = {0};
-	    uint32_t free_after[4] = {0};
-	    HAL_StatusTypeDef status[4];
-
-	    header.StdId = 0x303U;
-	    header.IDE = CAN_ID_STD;
-	    header.RTR = CAN_RTR_DATA;
-	    header.DLC = 8U;
-	    header.TransmitGlobalTime = DISABLE;
-
-	    for (unsigned i = 0U; i < 4U; ++i)
-	    {
-	    	HAL_StatusTypeDef wait_status =
-	    	    CAN_Driver_WaitTxFree(2U);
-
-	    	if (wait_status != HAL_OK)
-	    	{
-	    	    free_before[i] =
-	    	        HAL_CAN_GetTxMailboxesFreeLevel(&hcan1);
-
-	    	    free_after[i] = free_before[i];
-	    	    status[i] = wait_status;
-	    	    continue;
-	    	}
-	    	free_before[i] =
-	            HAL_CAN_GetTxMailboxesFreeLevel(&hcan1);
-
-	        status[i] = CAN_Driver_Transmit(
-	            &hcan1,
-	            &header,
-	            data,
-	            &mailbox
-	        );
-
-	        free_after[i] =
-	            HAL_CAN_GetTxMailboxesFreeLevel(&hcan1);
-	    }
-
-	    for (unsigned i = 0U; i < 4U; ++i)
-	    {
-	        char msg[140];
-
-	        snprintf(
-	            msg,
-	            sizeof(msg),
-	            "MAILBOX TEST | frame=%u before=%lu "
-	            "after=%lu hal=%d\r\n",
-	            i + 1U,
-	            (unsigned long)free_before[i],
-	            (unsigned long)free_after[i],
-	            (int)status[i]
-	        );
-
-	        HAL_UART_Transmit(
-	            &huart3,
-	            (uint8_t *)msg,
-	            (uint16_t)strlen(msg),
-	            100U
-	        );
-	        HAL_Delay(100U);
-
-	        char final_msg[180];
-
-	        snprintf(
-	            final_msg,
-	            sizeof(final_msg),
-	            "MAILBOX FINAL | free=%lu TSR=0x%08lX "
-	            "ESR=0x%08lX PCLK1=%lu\r\n",
-	            (unsigned long)HAL_CAN_GetTxMailboxesFreeLevel(&hcan1),
-	            (unsigned long)hcan1.Instance->TSR,
-	            (unsigned long)hcan1.Instance->ESR,
-	            (unsigned long)HAL_RCC_GetPCLK1Freq()
-	        );
-
-	        HAL_UART_Transmit(
-	            &huart3,
-	            (uint8_t *)final_msg,
-	            (uint16_t)strlen(final_msg),
-	            100U
-	        );
-	    }
-
-	    return;
-	}
-	if (strcmp(cmd, "tx diag") == 0)
-	{
-	    can_driver_tx_diag_t diag = {0};
-	    char msg[240];
-
-	    if (CAN_Driver_GetLastTxFailure(&diag))
-	    {
-	        snprintf(
-	            msg,
-	            sizeof(msg),
-	            "CAN TX FAIL | t=%lu id=0x%03lX "
-	            "dlc=%lu free_mb=%lu herr=0x%08lX "
-	            "state=%lu policy_ok=%lu hal=%lu\r\n",
-	            (unsigned long)diag.timestamp,
-	            (unsigned long)diag.cob_id,
-	            (unsigned long)diag.dlc,
-	            (unsigned long)diag.free_mb,
-	            (unsigned long)diag.herr,
-	            (unsigned long)diag.can_state,
-	            (unsigned long)diag.policy_ok,
-	            (unsigned long)diag.hal_status
-	        );
-	    }
-	    else
-	    {
-	        snprintf(
-	            msg,
-	            sizeof(msg),
-	            "CAN TX DIAG | NO FAILURE RECORDED\r\n"
-	        );
-	    }
-
-	    HAL_UART_Transmit(
-	        &huart3,
-	        (uint8_t *)msg,
-	        (uint16_t)strlen(msg),
-	        100U
-	    );
-
-	    return;
-	}
-	if (strcmp(cmd, "auth test fault x") == 0)
-	{
-	    Motion_AuthFault(&axis_x);
-
-	    const char *msg =
-	        "AUTH TEST | X fault latched | NO MOTION\r\n";
-
-	    HAL_UART_Transmit(
-	        &huart3,
-	        (uint8_t *)msg,
-	        strlen(msg),
-	        HAL_MAX_DELAY);
-
-	    return;
-	}
-
-	if (strcmp(cmd, "auth test init x") == 0)
-	{
-	    bool result = Motion_AuthBeginInitialization(&axis_x);
-
-	    char msg[100];
-	    int len = snprintf(
-	        msg,
-	        sizeof(msg),
-	        "AUTH INIT TEST | X result=%u | State=%d | NO MOTION\r\n",
-	        (unsigned int)result,
-	        (int)Motion_GetAuthState(&axis_x)
-	    );
-
-	    HAL_UART_Transmit(
-	        &huart3,
-	        (uint8_t *)msg,
-	        (uint16_t)len,
-	        HAL_MAX_DELAY);
-
-	    return;
-	}
-
-	if (strcmp(cmd, "auth test fault z") == 0)
-	{
-	    Motion_AuthFault(&axis_z);
-
-	    const char *msg =
-	        "AUTH TEST | Z fault latched | NO MOTION\r\n";
-
-	    HAL_UART_Transmit(
-	        &huart3,
-	        (uint8_t *)msg,
-	        strlen(msg),
-	        HAL_MAX_DELAY);
-
-	    return;
-	}
-
-
-
-
-#if ENABLE_MOTION_COMMANDS == 0U
-	if ((strcmp(cmd, "prep x") == 0) ||
-	    (strcmp(cmd, "prep z") == 0) ||
-	    (strcmp(cmd, "start x") == 0) ||
-	    (strcmp(cmd, "start z") == 0) ||
-	    (strcmp(cmd, "sync start20") == 0) ||
-	    (strcmp(cmd, "sync start10") == 0) ||
-	    (strcmp(cmd, "sync start5") == 0) ||
-	    (strcmp(cmd, "sync start2") == 0) ||
-	    (strcmp(cmd, "measure start20") == 0) ||
-	    (strcmp(cmd, "measure start10") == 0) ||
-	    (strcmp(cmd, "measure start5") == 0) ||
-		(strcmp(cmd, "tpdo sync x") == 0) ||
-		(strcmp(cmd, "tpdo sync z") == 0) ||
-		(strcmp(cmd, "tpdo sync on") == 0) ||
-		(strcmp(cmd, "tpdo sync restore") == 0) ||
-		(strcmp(cmd, "restore tpdo x") == 0) ||
-		(strcmp(cmd, "restore tpdo z") == 0))
-    {
-        const char *msg =
-            "BLOCKED: Drive preparation disabled.\r\n";
-
-        HAL_UART_Transmit(
-            &huart3,
-            (uint8_t *)msg,
-            strlen(msg),
-            HAL_MAX_DELAY
-        );
-
-        return;
-    }
-#endif
-
-    /* Manual X bench-reference review: no homing and no drive writes.
-     * A captured encoder reading is NOT a physical home. This command
-     * requires a separately reviewed current-session coordinate window.
-     * It never changes axis->homed or opens the motion safety gate. */
-    if (strcmp(cmd, "x bench ref check") == 0 ||
-        strcmp(cmd, "z bench ref check") == 0)
-    {
-        axis_t *axis = (strstr(cmd, "refok z") != NULL || cmd[0] == 'z') ? &axis_z : &axis_x;
-        const unsigned ri = (axis == &axis_x) ? 0U : 1U;
-        const char label = (ri == 0U) ? 'X' : 'Z';
-        uint16_t sw = 0U;
-        uint32_t pos_first = 0U, pos_second = 0U, target = 0U;
-        bool reads =
-            CANopen_ReadStatusword(axis->node_id, &sw, 500U) == HAL_OK &&
-            CANopen_ReadU32(axis->node_id, 0x6064U, 0U, &pos_first, 500U) == HAL_OK &&
-            CANopen_ReadU32(axis->node_id, 0x607AU, 0U, &target, 500U) == HAL_OK;
-        if (reads)
-        {
-            HAL_Delay(50U);
-            reads = CANopen_ReadU32(axis->node_id, 0x6064U, 0U,
-                                   &pos_second, 500U) == HAL_OK;
-        }
-        const int64_t drift = (int64_t)(int32_t)pos_second -
-                              (int64_t)(int32_t)pos_first;
-        const int64_t ref_error = (int64_t)(int32_t)pos_second -
-                                  (int64_t)ref_observed_position[ri];
-        const int64_t target_error = (int64_t)(int32_t)target -
-                                     (int64_t)(int32_t)pos_second;
-        bool checked = reads && !motion_armed &&
-            Motion_GetAuthState(axis) == MOTION_AUTH_DISABLED &&
-            !axis->safety_gate_ok && axis->nmt_state == 0x05U &&
-            CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
-            ref_observation_valid[ri] && drift >= -1 && drift <= 1 &&
-            ref_error >= -1 && ref_error <= 1 &&
-            target_error >= -1 && target_error <= 1 &&
-            Motion_BenchWindowContains(axis, (int32_t)pos_second) &&
-            Motion_BenchWindowContains(axis, (int32_t)target) &&
-            Motion_TargetWithinDriveLimits(axis->node_id, (int32_t)pos_second) &&
-            Motion_TargetWithinDriveLimits(axis->node_id, (int32_t)target);
-        /* Do not turn a passing software check into homing or motion approval.
-         * Physical reference/stop validation is a separate lab process. */
-        axis->bench_reference_validated = false;
-        char msg[220];
-        int len = snprintf(msg, sizeof(msg),
-            "%c BENCH REF CHECK | reads=%u observed=%u stable=%u "
-            "window=%u actual=%ld target=%ld checks=%u "
-            "homed=0 validated=0 ACTUATION=%u NO_WRITE NO_MOTION\r\n",
-            label, (unsigned)reads, (unsigned)ref_observation_valid[ri],
-            (unsigned)(reads && drift >= -1 && drift <= 1),
-            (unsigned)(ri == 0U ? LAB_X_BENCH_WINDOW_CONFIRMED : LAB_Z_WINDOW_CONFIRMED),
-            (long)(int32_t)pos_second, (long)(int32_t)target,
-            (unsigned)checked, (unsigned)LAB_ACTUATION_APPROVED);
-        if (len > 0)
-            HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-                (uint16_t)((len < (int)sizeof(msg)) ? len :
-                           (int)sizeof(msg)-1), HAL_MAX_DELAY);
-        return;
-    }
-
-    /* Explicit X-only MANUAL bench reference validation, not homing.
-     * No drive writes. Only validate the current-session encoder observation
-     * while the drive is disabled, inside the approved coordinate window. */
-    if (strcmp(cmd, "refok x") == 0 ||
-        strcmp(cmd, "refok z") == 0)
-    {
-        axis_t *axis = (strstr(cmd, "refok z") != NULL || cmd[0] == 'z') ? &axis_z : &axis_x;
-        const unsigned ri = (axis == &axis_x) ? 0U : 1U;
-        const char label = (ri == 0U) ? 'X' : 'Z';
-        uint16_t sw = 0U;
-        uint32_t p1 = 0U, p2 = 0U, target = 0U;
-        axis->bench_reference_validated = false; /* fail closed */
-        bool reads =
-            CANopen_ReadStatusword(axis->node_id, &sw, 500U) == HAL_OK &&
-            CANopen_ReadU32(axis->node_id, 0x6064U, 0U, &p1, 500U) == HAL_OK &&
-            CANopen_ReadU32(axis->node_id, 0x607AU, 0U, &target, 500U) == HAL_OK;
-        if (reads)
-        {
-            HAL_Delay(50U);
-            reads = CANopen_ReadU32(axis->node_id, 0x6064U, 0U, &p2, 500U) == HAL_OK;
-        }
-        int64_t drift = (int64_t)(int32_t)p2 - (int64_t)(int32_t)p1;
-        int64_t reference_error = (int64_t)(int32_t)p2 -
-                                  (int64_t)ref_observed_position[ri];
-        int64_t target_error = (int64_t)(int32_t)target -
-                               (int64_t)(int32_t)p2;
-        bool verified = reads && !motion_armed && !axis->homed &&
-            (ri == 0U ? LAB_X_BENCH_WINDOW_CONFIRMED : LAB_Z_WINDOW_CONFIRMED) == 1U &&
-            ref_observation_valid[ri] && !axis->safety_gate_ok &&
-            axis->nmt_state == 0x05U &&
-            Motion_GetAuthState(axis) == MOTION_AUTH_DISABLED &&
-            CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
-            drift >= -1 && drift <= 1 &&
-            reference_error >= -1 && reference_error <= 1 &&
-            target_error >= -1 && target_error <= 1 &&
-            Motion_BenchWindowContains(axis, (int32_t)p2) &&
-            Motion_BenchWindowContains(axis, (int32_t)target) &&
-            Motion_TargetWithinDriveLimits(axis->node_id, (int32_t)p2) &&
-            Motion_TargetWithinDriveLimits(axis->node_id, (int32_t)target);
-        axis->bench_reference_validated = verified;
-        char msg[180];
-        int len = snprintf(msg, sizeof(msg),
-            "REF %c MANUAL | reads=%u validated=%u actual=%ld target=%ld "
-            "homed=%u actuation=%u NO_WRITE NO_MOTION\r\n",
-            label, (unsigned)reads, (unsigned)verified,
-            (long)(int32_t)p2, (long)(int32_t)target,
-            (unsigned)axis->homed, (unsigned)LAB_ACTUATION_APPROVED);
-        if (len > 0)
-            HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-                (uint16_t)((len < (int)sizeof(msg)) ? len :
-                           (int)sizeof(msg) - 1), HAL_MAX_DELAY);
-        return;
-    }
-
-    /* Firmware review: legacy motion commands remain disabled. */
-    if ((strcmp(cmd, "move x tiny") == 0) ||
-        (strcmp(cmd, "move z tiny") == 0) ||
-        (strcmp(cmd, "test z rpdo2") == 0) ||
-        (strcmp(cmd, "test x timed") == 0) ||
-        (strcmp(cmd, "test x n30") == 0))
-    {
-        const char *msg =
-            "BLOCKED: Legacy motion commands disabled.\r\n";
-
-        HAL_UART_Transmit(
-            &huart3,
-            (uint8_t *)msg,
-            strlen(msg),
-            HAL_MAX_DELAY
-        );
-        return;
-    }
-    /* Supervised CiA 402 enable; never auto-executes at boot. */
-    if ((strcmp(cmd, "enable x") == 0) || (strcmp(cmd, "enable z") == 0))
-    {
-        axis_t *axis = (cmd[7] == 'x') ? &axis_x : &axis_z;
-        uint32_t actual_submode = 0U, actual_raw = 0U, stored_raw = 0U;
-        uint16_t statusword = 0U;
-        char msg[160];
-        motion_result_t result = MOTION_RESULT_COMM_ERROR;
-        bool checked = false;
-        /* The old stored X target was outside its measured limits. Do not
-         * enable torque until the present and stored targets are reconciled. */
-        if (LAB_ACTUATION_APPROVED != 0U &&
-            Motion_IsPermitted(axis) &&
-            Motion_GetAuthState(axis) == MOTION_AUTH_DISABLED &&
-            axis->bench_reference_validated &&
-            ((axis == &axis_x && LAB_X_BENCH_WINDOW_CONFIRMED == 1U) ||
-             (axis == &axis_z && LAB_Z_WINDOW_CONFIRMED == 1U)) &&
-            CANopen_ReadU32(axis->node_id, 0x3202U, 0x00U,
-                            &actual_submode, 500U) == HAL_OK &&
-            CANopen_ReadU32(axis->node_id, 0x6064U, 0x00U,
-                            &actual_raw, 500U) == HAL_OK &&
-            CANopen_ReadU32(axis->node_id, 0x607AU, 0x00U,
-                            &stored_raw, 500U) == HAL_OK &&
-            Motion_TargetWithinDriveLimits(axis->node_id, (int32_t)actual_raw) &&
-            Motion_TargetWithinDriveLimits(axis->node_id, (int32_t)stored_raw) &&
-            (Motion_BenchWindowContains(axis, (int32_t)actual_raw) &&
-             Motion_BenchWindowContains(axis, (int32_t)stored_raw)))
-        {
-            int64_t target_error =
-                (int64_t)(int32_t)stored_raw - (int64_t)(int32_t)actual_raw;
-            /* Reject an unexpected jump in the drive's previous target. */
-            if (target_error >= -1 && target_error <= 1)
-            {
-                axis->drive_submode_0x3202 = actual_submode;
-                checked = true;
-                result = Motion_EnableAxis(axis, 1, actual_submode, 1000U);
-            }
-        }
-        HAL_StatusTypeDef sw_status = CANopen_ReadStatusword(
-            axis->node_id, &statusword, 100U);
-        int len = snprintf(msg, sizeof(msg),
-            "ENABLE | node=%u checks=%u result=%d status=%s0x%04X gate=%u\r\n",
-            (unsigned int)axis->node_id, (unsigned int)checked,
-            (int)result, (sw_status == HAL_OK) ? "" : "UNREADABLE ",
-            (unsigned int)statusword, (unsigned int)axis->safety_gate_ok);
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)len, HAL_MAX_DELAY);
-        return;
-    }
-    /* Software controlled shutdown; not a hardware emergency stop. */
-    if ((strcmp(cmd, "disable x") == 0) || (strcmp(cmd, "disable z") == 0))
-    {
-        axis_t *axis = (cmd[8] == 'x') ? &axis_x : &axis_z;
-        uint16_t statusword = 0U;
-        uint32_t actual_submode = 0U;
-        HAL_StatusTypeDef tx = HAL_ERROR;
-        /* The stop frame bypasses the motion gate, but remains restricted
-         * to an exact RPDO1 controlword and verified drive submode. */
-        if (CANopen_ReadU32(axis->node_id, 0x3202U, 0x00U,
-                            &actual_submode, 200U) == HAL_OK)
-        {
-            axis->drive_submode_0x3202 = actual_submode;
-            tx = CANopen_SendRPDO1(axis->rpdo1_cob_id, 0x0006U,
-                                   1, actual_submode);
-        }
-        if (tx == HAL_OK)
-            Motion_AuthDisable(axis);
-        HAL_StatusTypeDef sw = CANopen_ReadStatusword(axis->node_id,
-                                                      &statusword, 100U);
-        char msg[140];
-        int len = snprintf(msg, sizeof(msg),
-            "DISABLE | node=%u tx=%d status_read=%d status=0x%04X\r\n",
-            (unsigned int)axis->node_id, (int)tx,
-            (int)sw, (unsigned int)statusword);
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)len, HAL_MAX_DELAY);
         return;
     }
     /* Bench-only bounded relative move (motion is explicitly gated). */
@@ -2678,8 +1611,7 @@ void Console_HandleCommand(const char *cmd)
         if (!Motion_IsPermitted(axis) ||
             Motion_GetAuthState(axis) != MOTION_AUTH_READY ||
             axis->cia402_state != CIA402_STATE_OPERATION_ENABLED ||
-            !axis->bench_reference_validated ||
-            LAB_ACTUATION_APPROVED == 0U)
+            !axis->bench_reference_validated)
         {
             const char *error =
                 "MOVE REJECTED | Not armed/READY/reference-approved; NO MOTION\r\n";
@@ -2706,1394 +1638,33 @@ void Console_HandleCommand(const char *cmd)
         }
         /* Open permission only for this checked, synchronous call. */
         axis->safety_gate_ok = true;
+        uint32_t move_start_ms = HAL_GetTick();
+        /* Timeout from distance (same formula as move xz): |d|/v + 2 s, floor 5 s. */
+        uint32_t move_abs = (uint32_t)(parsed_delta < 0L ? -parsed_delta : parsed_delta);
+        uint32_t move_timeout_ms = (move_abs * 1000U + MOTION_LAB_MAX_VELOCITY - 1U) /
+                                   MOTION_LAB_MAX_VELOCITY + 2000U;
+        if (move_timeout_ms < 5000U) move_timeout_ms = 5000U;
         result = Motion_ProfilePosition(axis, target_position,
-                                        MOTION_LAB_MAX_VELOCITY, 5000U);
+                                        MOTION_LAB_MAX_VELOCITY, move_timeout_ms);
         axis->safety_gate_ok = false;
         if (result != MOTION_RESULT_OK)
             Motion_AuthFault(axis);
         motion_profile_diagnostic_t diag = Motion_GetLastProfileDiagnostic();
         int len = snprintf(msg, sizeof(msg),
-            "MOVE X/Z | node=%u start=%ld delta=%ld target=%ld vel=%u result=%d stage=%u hal=%d err=%ld actual_vel=%ld samples=%u\r\n",
+            "MOVE X/Z | node=%u start=%ld delta=%ld target=%ld vel=%u result=%d stage=%u hal=%d err=%ld actual_vel=%ld samples=%u duration_ms=%lu\r\n",
             (unsigned int)axis->node_id, (long)current_position,
             parsed_delta, (long)target_position,
             (unsigned int)MOTION_LAB_MAX_VELOCITY, (int)result,
             (unsigned int)diag.stage, (int)diag.hal_status,
             (long)diag.position_error, (long)diag.velocity,
-            (unsigned int)diag.samples_ok);
+            (unsigned int)diag.samples_ok, (unsigned long)(HAL_GetTick()-move_start_ms));
         HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)len, HAL_MAX_DELAY);
         return;
     }
-    if (strcmp(cmd, "scaling x") == 0)
-    {
-        Console_PrintScaling(axis_x.node_id);
-        return;
-    }
-
-    if (strcmp(cmd, "scaling z") == 0)
-    {
-        Console_PrintScaling(axis_z.node_id);
-        return;
-    }
-    else if (strcmp(cmd, "x stop feedback") == 0)
-    {
-        /* READ ONLY. Does not send Halt, Quick Stop, or an enable command. */
-        motion_x_stop_report_t sample;
-        bool ok = Motion_XReadStopFeedback(&sample);
-        char msg[230];
-        int len = snprintf(msg, sizeof(msg),
-            "X STOP FEEDBACK | reads=%u sw=%04X vel=%ld pos1=%ld "
-            "pos2=%ld vel_zero=%u stable=%u bit10=%u "
-            "STOP_VERIFIED=0 NO_WRITE NO_MOTION\r\n",
-            (unsigned)ok, (unsigned)sample.statusword,
-            (long)sample.velocity, (long)sample.position_first,
-            (long)sample.position_second,
-            (unsigned)sample.velocity_near_zero,
-            (unsigned)sample.position_stable,
-            (unsigned)sample.status_bit10);
-        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
-                          (uint16_t)len, HAL_MAX_DELAY);
-        return;
-    }
-    else if (strcmp(cmd, "halt x") == 0 ||
-             strcmp(cmd, "halt z") == 0)
-    {
-        axis_t *axis =
-            (strcmp(cmd, "halt x") == 0)
-            ? &axis_x : &axis_z;
-
-        motion_result_t result = Motion_HaltAxis(axis);
-
-        char msg[100];
-        int len = snprintf(
-            msg,
-            sizeof(msg),
-            "HALT | Node=%u | result=%d\r\n",
-            axis->node_id,
-            (int)result
-        );
-
-        HAL_UART_Transmit(
-            &huart3,
-            (uint8_t *)msg,
-            len,
-            HAL_MAX_DELAY
-        );
-        if (axis == &axis_x)
-        {
-            motion_x_stop_report_t stop = Motion_GetLastXStopReport();
-            char detail[180];
-            int n = snprintf(detail, sizeof(detail),
-                "X STOP RESULT | halt=%u quick_stop=%u quick_tx=%u "
-                "verified=%u feedback=%u NO_ESTOP_CLAIM\r\n",
-                (unsigned)stop.halt_attempted,
-                (unsigned)stop.quick_stop_attempted,
-                (unsigned)stop.quick_stop_tx_ok,
-                (unsigned)stop.stop_verified,
-                (unsigned)stop.feedback_ok);
-            HAL_UART_Transmit(&huart3, (uint8_t *)detail,
-                              (uint16_t)n, HAL_MAX_DELAY);
-        }
-        return;
-    }
-	if (strcmp(cmd, "sync start20") == 0)
-	{
-	    if (SyncGroup_CanStart(
-	            &sync_group,
-	            HAL_GetTick()))
-	    {
-	        SyncGroup_Start(
-	            &sync_group,
-	            HAL_GetTick());
-
-	        if (CANopen_SYNC_Start(20U) != HAL_OK)
-	        {
-	            SyncGroup_Abort(
-	                &sync_group,
-	                SYNC_GROUP_FLAG_NONE);
-
-	            CANopen_SYNC_Stop();
-
-	            motion_armed = false;
-	            axis_x.safety_gate_ok = false;
-	            axis_z.safety_gate_ok = false;
-	        }
-	    }
-	}
-	if (strcmp(cmd, "arm") == 0)
-	{
-	#if ENABLE_MOTION_COMMANDS == 0U
-	    const char *msg =
-	        "BLOCKED: Motion disabled at compile time.\r\n";
-
-	    HAL_UART_Transmit(
-	        &huart3,
-	        (uint8_t *)msg,
-	        strlen(msg),
-	        HAL_MAX_DELAY
-	    );
-
-	    return;
-	#else
-	    motion_armed = true;
-
-	    const char *msg = "MOTION ARMED\r\n";
-
-	    HAL_UART_Transmit(
-	        &huart3,
-	        (uint8_t *)msg,
-	        strlen(msg),
-	        HAL_MAX_DELAY
-	    );
-
-	    return;
-	#endif
-	}
-	else if (strcmp(cmd, "disarm") == 0)
-	{
-		motion_armed = false;
-		/* Revoke authorization for both axes independently. */
-		Motion_AuthDisable(&axis_x);
-		Motion_AuthDisable(&axis_z);
-	    const char *msg = "MOTION DISARMED\r\n";
-
-	    HAL_UART_Transmit(
-	        &huart3,
-	        (uint8_t *)msg,
-	        strlen(msg),
-	        HAL_MAX_DELAY
-	    );
-
-	    return;
-	}
-	else if (strcmp(cmd, "sync start10") == 0)
-	{
-	    if (SyncGroup_CanStart(
-	            &sync_group,
-	            HAL_GetTick()))
-	    {
-	        SyncGroup_Start(
-	            &sync_group,
-	            HAL_GetTick());
-
-	        if (CANopen_SYNC_Start(10U) != HAL_OK)
-	        {
-	            SyncGroup_Abort(
-	                &sync_group,
-	                SYNC_GROUP_FLAG_NONE);
-	            CANopen_SYNC_Stop();
-
-	                motion_armed = false;
-	                axis_x.safety_gate_ok = false;
-	                axis_z.safety_gate_ok = false;
-	        }
-	    }
-	}
-	else if (strcmp(cmd, "sync start5") == 0)
-	{
-	    if (SyncGroup_CanStart(
-	            &sync_group,
-	            HAL_GetTick()))
-	    {
-	        SyncGroup_Start(
-	            &sync_group,
-	            HAL_GetTick());
-
-	        if (CANopen_SYNC_Start(5U) != HAL_OK)
-	        {
-	            SyncGroup_Abort(
-	                &sync_group,
-	                SYNC_GROUP_FLAG_NONE);
-	            CANopen_SYNC_Stop();
-
-	            motion_armed = false;
-	            axis_x.safety_gate_ok = false;
-	            axis_z.safety_gate_ok = false;
-	        }
-	    }
-	}
-	else if (strcmp(cmd, "sync start2") == 0)
-	{
-	    if (SyncGroup_CanStart(
-	            &sync_group,
-	            HAL_GetTick()))
-	    {
-	        SyncGroup_Start(
-	            &sync_group,
-	            HAL_GetTick());
-
-	        if (CANopen_SYNC_Start(2U) != HAL_OK)
-	        {
-	            SyncGroup_Abort(
-	                &sync_group,
-	                SYNC_GROUP_FLAG_NONE);
-	            CANopen_SYNC_Stop();
-
-	            motion_armed = false;
-	            axis_x.safety_gate_ok = false;
-	            axis_z.safety_gate_ok = false;
-	        }
-	    }
-	}
-	else if (strcmp(cmd, "sync status") == 0)
-	{
-	    uint32_t now = HAL_GetTick();
-
-	    SyncGroup_Update(&sync_group, now);
-
-	    char msg[320];
-
-	    int len = snprintf(
-	        msg,
-	        sizeof(msg),
-	        "\r\n=== X/Z SYNC STATUS ===\r\n"
-	        "Group: %s\r\n"
-	        "Flags: 0x%08lX\r\n"
-			"X Node: %u | Heartbeat age: %lu ms | Homed: %u | BenchRef: %u | Gate: %u\r\n"
-	        "Z Node: %u | Heartbeat age: %lu ms | Homed: %u | BenchRef: %u | Gate: %u\r\n"
-	        "X feedback age: %lu ms\r\n"
-	        "Z feedback age: %lu ms\r\n"
-	        "Heartbeat timeout: %lu ms\r\n"
-	        "Feedback timeout: %lu ms\r\n",
-	        SyncGroup_StateToString(sync_group.state),
-	        (unsigned long)sync_group.flags,
-	        (unsigned int)axis_x.node_id,
-	        (unsigned long)(axis_x.heartbeat_last_seen_ms ?
-	            now - axis_x.heartbeat_last_seen_ms : 0U),
-	        (unsigned int)axis_x.homed,
-			(unsigned int)axis_x.bench_reference_validated,
-	        (unsigned int)axis_x.safety_gate_ok,
-	        (unsigned int)axis_z.node_id,
-	        (unsigned long)(axis_z.heartbeat_last_seen_ms ?
-	            now - axis_z.heartbeat_last_seen_ms : 0U),
-	        (unsigned int)axis_z.homed,
-			(unsigned int)axis_z.bench_reference_validated,
-	        (unsigned int)axis_z.safety_gate_ok,
-	        (unsigned long)sync_group.x1_feedback_age_ms,
-	        (unsigned long)sync_group.x2_feedback_age_ms,
-	        (unsigned long)sync_group.heartbeat_timeout_ms,
-	        (unsigned long)sync_group.feedback_timeout_ms
-	    );
-
-	    if (len > 0)
-	    {
-	        uint16_t tx_len =
-	            (len < (int)sizeof(msg)) ?
-	            (uint16_t)len :
-	            (uint16_t)(sizeof(msg) - 1U);
-
-	        HAL_UART_Transmit(
-	            &huart3,
-	            (uint8_t *)msg,
-	            tx_len,
-	            HAL_MAX_DELAY
-	        );
-	    }
-
-	    return;
-	}
-
-	else if (strcmp(cmd, "log start") == 0)
-	{
-	    last_logged_cycle = 0U;
-	    TimingLog_Start();
-	}
-    else if (strcmp(cmd, "log stop") == 0)
-    {
-        TimingLog_Stop();
-    }
-    else if (strcmp(cmd, "log clear") == 0)
-    {
-        TimingLog_Clear();
-        last_logged_cycle = 0U;
-    }
-    else if (strcmp(cmd, "log dump") == 0)
-    {
-        TimingLog_DumpUART();
-    }
-    else if (strcmp(cmd, "heartbeat config") == 0)
-    {
-        CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1017, 0x00, 500);
-        CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x1017, 0x00, 500);
-    }
-    else if (strcmp(cmd, "homing inputs x") == 0)
-    {
-        CANopen_SDO_ReadAndPrint(1U, 0x60FD, 0x00, 500);
-        CANopen_SDO_ReadAndPrint(1U, 0x3240, 0x05, 500);
-        CANopen_SDO_ReadAndPrint(1U, 0x3240, 0x01, 500);
-        CANopen_SDO_ReadAndPrint(1U, 0x3240, 0x02, 500);
-        CANopen_SDO_ReadAndPrint(1U, 0x3240, 0x08, 500);
-        CANopen_SDO_ReadAndPrint(1U, 0x3242, 0x02, 500);
-        CANopen_SDO_ReadAndPrint(1U, 0x6098, 0x00, 500);
-    }
-    else if (strcmp(cmd, "homing config") == 0)
-    {
-        /* X-axis homing parameters */
-        CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x6098, 0x00, 500);
-        CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x6099, 0x01, 500);
-        CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x6099, 0x02, 500);
-        CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x609A, 0x00, 500);
-
-        /* Z-axis homing parameters */
-        CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6098, 0x00, 500);
-        CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6099, 0x01, 500);
-        CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6099, 0x02, 500);
-        CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x609A, 0x00, 500);
-    }
-    else if (strcmp(cmd, "verify 1") == 0)
-    {
-        CANopen_PrintExpectedIds(axis_x.node_id);
-        (void)CANopen_VerifyNodeReadOnly(axis_x.node_id);
-        (void)CANopen_VerifyPDOIds(axis_x.node_id);
-    }
-    else if (strcmp(cmd, "verify 3") == 0)
-    {
-        CANopen_PrintExpectedIds(axis_z.node_id);
-        (void)CANopen_VerifyNodeReadOnly(axis_z.node_id);
-        (void)CANopen_VerifyPDOIds(axis_z.node_id);
-    }
-    else if (strcmp(cmd, "move x tiny") == 0)
-    {
-        motion_result_t result;
-        char msg[100];
-
-        HAL_UART_Transmit(
-            &huart3,
-            (uint8_t *)"MOVE X COMMAND RECEIVED\r\n",
-            strlen("MOVE X COMMAND RECEIVED\r\n"),
-            HAL_MAX_DELAY
-        );
-
-        result = Motion_EnableAxis(
-            &axis_x,
-            1,
-            axis_x.drive_submode_0x3202,
-            1000U
-        );
-
-        int len = snprintf(
-            msg,
-            sizeof(msg),
-            "Motion_EnableAxis result = %d\r\n",
-            (int)result
-        );
-
-        HAL_UART_Transmit(
-            &huart3,
-            (uint8_t *)msg,
-            len,
-            HAL_MAX_DELAY
-        );
-
-        if (result == MOTION_RESULT_OK)
-        {
-            result = Motion_ProfilePosition(
-                &axis_x,
-                7,
-                8,
-                5000U
-            );
-
-            len = snprintf(
-                msg,
-                sizeof(msg),
-                "Motion_ProfilePosition result = %d\r\n",
-                (int)result
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-        }
-    }
-
-    else if (strcmp(cmd, "check x") == 0)
-    {
-        CANopen_SDO_ReadAndPrint(
-            axis_x.node_id,
-            0x6041,
-            0x00,
-            500
-        );
-
-        CANopen_SDO_ReadAndPrint(
-            axis_x.node_id,
-            0x6061,
-            0x00,
-            500
-        );
-
-        /* Read Quick Stop Option Code (0x605A:00) */
-        CANopen_SDO_ReadAndPrint(
-            axis_x.node_id,
-            0x605A,
-            0x00,
-            500
-        );
-        CANopen_SDO_ReadAndPrint(
-            axis_x.node_id,
-            0x3202,
-            0x00,
-            500
-        );
-
-        CANopen_SDO_ReadAndPrint(
-            axis_x.node_id,
-            0x60FF,
-            0x00,
-            500
-        );
-
-        CANopen_SDO_ReadAndPrint(
-            axis_x.node_id,
-            0x6064,
-            0x00,
-            500
-        );
-    }
-
-    else if (strcmp(cmd, "prep x") == 0)
-    {
-        HAL_UART_Transmit(
-            &huart3,
-            (uint8_t *)"PREP X RECEIVED\r\n",
-            strlen("PREP X RECEIVED\r\n"),
-            HAL_MAX_DELAY
-        );
-
-        /* Force Profile Velocity target to zero */
-        (void)CANopen_SDO_Write32(
-            axis_x.node_id,
-            0x60FF,
-            0x00,
-            0
-        );
-
-        HAL_Delay(50);
-
-        /* Verify zero */
-        CANopen_SDO_ReadAndPrint(
-            axis_x.node_id,
-            0x60FF,
-            0x00,
-            500
-        );
-
-        /* Fresh mode */
-        CANopen_SDO_ReadAndPrint(
-            axis_x.node_id,
-            0x6061,
-            0x00,
-            500
-        );
-
-        /* Fresh submode */
-        CANopen_SDO_ReadAndPrint(
-            axis_x.node_id,
-            0x3202,
-            0x00,
-            500
-        );
-
-        /* Fresh statusword */
-        CANopen_SDO_ReadAndPrint(
-            axis_x.node_id,
-            0x6041,
-            0x00,
-            500
-        );
-
-        /* Fresh actual position */
-        CANopen_SDO_ReadAndPrint(
-            axis_x.node_id,
-            0x6064,
-            0x00,
-            500
-        );
-    }
-    else if (strcmp(cmd, "tpdo sync x") == 0)
-    {
-        uint32_t now_ms = HAL_GetTick();
-
-        HAL_StatusTypeDef rx =
-            CANopen_TPDOSyncConfig_Request(
-                &x_tpdo_sync_config,
-                now_ms
-            );
-
-        char msg[80];
-
-        int len = snprintf(
-            msg,
-            sizeof(msg),
-            "TPDO SYNC X REQUEST | X=%d\r\n",
-            (int)rx
-        );
-
-        HAL_UART_Transmit(
-            &huart3,
-            (uint8_t *)msg,
-            len,
-            HAL_MAX_DELAY
-        );
-    }
-    else if (strcmp(cmd, "prep z") == 0)
-    {
-        HAL_UART_Transmit(
-            &huart3,
-            (uint8_t *)"PREP Z RECEIVED\r\n",
-            strlen("PREP Z RECEIVED\r\n"),
-            HAL_MAX_DELAY
-        );
-
-        /* Force Z velocity target to zero */
-        (void)CANopen_SDO_Write32(
-            axis_z.node_id,
-            0x60FF,
-            0x00,
-            0
-        );
-
-        HAL_Delay(50);
-
-        CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x60FF, 0x00, 500);
-        CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6061, 0x00, 500);
-        CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x3202, 0x00, 500);
-        CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6041, 0x00, 500);
-        CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6064, 0x00, 500);
-    }
-    else if (strcmp(cmd, "start x") == 0)
-    {
-        CAN_TxHeaderTypeDef nmt_header = {0};
-        uint32_t mailbox;
-        uint8_t nmt_data[2];
-
-        nmt_header.StdId = 0x000;
-        nmt_header.ExtId = 0;
-        nmt_header.IDE = CAN_ID_STD;
-        nmt_header.RTR = CAN_RTR_DATA;
-        nmt_header.DLC = 2;
-        nmt_header.TransmitGlobalTime = DISABLE;
-
-        /* NMT Start Remote Node */
-        nmt_data[0] = 0x01;
-        nmt_data[1] = axis_x.node_id;
-        HAL_StatusTypeDef tx_status = CAN_Driver_Transmit(
-            &hcan1,
-            &nmt_header,
-            nmt_data,
-            &mailbox
-        );
-
-        const char *msg =
-            (tx_status == HAL_OK)
-            ? "NMT START X QUEUED | Await node-state confirmation\r\n"
-            : "NMT START X FAILED | CAN TX rejected or unavailable\r\n";
-
-        HAL_UART_Transmit(
-            &huart3,
-            (uint8_t *)msg,
-            (uint16_t)strlen(msg),
-            HAL_MAX_DELAY
-        );
-    }
-        else if (strcmp(cmd, "start z") == 0)
-            {
-                CAN_TxHeaderTypeDef nmt_header = {0};
-                uint32_t mailbox;
-                uint8_t nmt_data[2];
-
-                nmt_header.StdId = 0x000;
-                nmt_header.ExtId = 0;
-                nmt_header.IDE = CAN_ID_STD;
-                nmt_header.RTR = CAN_RTR_DATA;
-                nmt_header.DLC = 2;
-                nmt_header.TransmitGlobalTime = DISABLE;
-
-                /* NMT Start Remote Node */
-                nmt_data[0] = 0x01;
-                nmt_data[1] = axis_z.node_id;
-
-                if (CAN_Driver_Transmit(
-                        &hcan1,
-                        &nmt_header,
-                        nmt_data,
-                        &mailbox) == HAL_OK)
-                {
-                    HAL_UART_Transmit(
-                        &huart3,
-                        (uint8_t *)"NMT START z SENT\r\n",
-                        strlen("NMT START z SENT\r\n"),
-                        HAL_MAX_DELAY
-                    );
-                }
-    }
-        else if (strcmp(cmd, "check z") == 0)
-        {
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x60FF, 0x00, 500);
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6041, 0x00, 500);
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6064, 0x00, 500);
-        }
-        else if (strcmp(cmd, "move z tiny") == 0)
-        {
-            motion_result_t result;
-            char msg[100];
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)"MOVE Z COMMAND RECEIVED\r\n",
-                strlen("MOVE Z COMMAND RECEIVED\r\n"),
-                HAL_MAX_DELAY
-            );
-
-            result = Motion_EnableAxis(
-                &axis_z,
-                1,
-                axis_z.drive_submode_0x3202,
-                1000U
-            );
-
-            int len = snprintf(
-                msg,
-                sizeof(msg),
-                "Motion_EnableAxis Z result = %d\r\n",
-                (int)result
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-
-            if (result == MOTION_RESULT_OK)
-            {
-                result = Motion_ProfilePosition(
-                    &axis_z,
-                    7,      /* current was 1, so +6 counts */
-                    8,
-                    5000U
-                );
-
-                len = snprintf(
-                    msg,
-                    sizeof(msg),
-                    "Motion_ProfilePosition Z result = %d\r\n",
-                    (int)result
-                );
-
-                HAL_UART_Transmit(
-                    &huart3,
-                    (uint8_t *)msg,
-                    len,
-                    HAL_MAX_DELAY
-                );
-            }
-        }
-        else if (strcmp(cmd, "diag z") == 0)
-        {
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6041, 0x00, 500);
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6061, 0x00, 500);
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6064, 0x00, 500);
-
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x607A, 0x00, 500);
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6081, 0x00, 500);
-
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6091, 0x01, 500);
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6091, 0x02, 500);
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6092, 0x01, 500);
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x6092, 0x02, 500);
-
-            /* RPDO2 mapping */
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x1601, 0x00, 500);
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x1601, 0x01, 500);
-            CANopen_SDO_ReadAndPrint(axis_z.node_id, 0x1601, 0x02, 500);
-        }
-        else if (strcmp(cmd, "test z rpdo2") == 0)
-        {
-            char msg[100];
-
-            int len = snprintf(
-                msg,
-                sizeof(msg),
-                "Z RPDO2 COB-ID = 0x%03X\r\n",
-                axis_z.rpdo2_cob_id
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-
-            HAL_StatusTypeDef result =
-                CANopen_SendRPDO2(
-                    axis_z.rpdo2_cob_id,
-                    7,
-                    8
-                );
-
-            len = snprintf(
-                msg,
-                sizeof(msg),
-                "RPDO2 send result = %d\r\n",
-                (int)result
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-
-            HAL_Delay(100);
-
-            CANopen_SDO_ReadAndPrint(
-                axis_z.node_id,
-                0x607A,
-                0x00,
-                500
-            );
-
-            CANopen_SDO_ReadAndPrint(
-                axis_z.node_id,
-                0x6081,
-                0x00,
-                500
-            );
-        }
-        else if (strcmp(cmd, "tpdo sync on") == 0)
-        {
-            uint32_t now_ms = HAL_GetTick();
-
-            HAL_StatusTypeDef rx =
-                CANopen_TPDOSyncConfig_Request(
-                    &x_tpdo_sync_config,
-                    now_ms
-                );
-
-            HAL_StatusTypeDef rz =
-                CANopen_TPDOSyncConfig_Request(
-                    &z_tpdo_sync_config,
-                    now_ms
-                );
-
-            char msg[100];
-
-            int len = snprintf(
-                msg,
-                sizeof(msg),
-                "TPDO SYNC REQUEST | X=%d Z=%d\r\n",
-                (int)rx,
-                (int)rz
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-        }
-        else if (strcmp(cmd, "check tpdo sync") == 0)
-        {
-            CANopen_SDO_ReadAndPrint(
-                axis_x.node_id,
-                0x1800,
-                0x02,
-                500
-            );
-
-            CANopen_SDO_ReadAndPrint(
-                axis_x.node_id,
-                0x1801,
-                0x02,
-                500
-            );
-
-            CANopen_SDO_ReadAndPrint(
-                axis_z.node_id,
-                0x1800,
-                0x02,
-                500
-            );
-
-            CANopen_SDO_ReadAndPrint(
-                axis_z.node_id,
-                0x1801,
-                0x02,
-                500
-            );
-        }
-        else if (strcmp(cmd, "tpdo sync restore") == 0)
-        {
-            uint32_t now_ms = HAL_GetTick();
-
-            HAL_StatusTypeDef rx =
-                CANopen_TPDOSyncConfig_RequestRestore(
-                    &x_tpdo_sync_config,
-                    now_ms
-                );
-
-            HAL_StatusTypeDef rz =
-                CANopen_TPDOSyncConfig_RequestRestore(
-                    &z_tpdo_sync_config,
-                    now_ms
-                );
-
-            char msg[100];
-
-            int len = snprintf(
-                msg,
-                sizeof(msg),
-                "TPDO RESTORE REQUEST | X=%d Z=%d\r\n",
-                (int)rx,
-                (int)rz
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-        }
-        else if (strcmp(cmd, "tpdo status") == 0)
-        {
-            char msg[180];
-
-            int len = snprintf(
-                msg,
-                sizeof(msg),
-                "TPDO STATUS | "
-                "X state=%d err=%d sync=%d | "
-                "Z state=%d err=%d sync=%d\r\n",
-                (int)x_tpdo_sync_config.state,
-                (int)x_tpdo_sync_config.error,
-                (int)x_tpdo_sync_config.synchronous_configured,
-                (int)z_tpdo_sync_config.state,
-                (int)z_tpdo_sync_config.error,
-                (int)z_tpdo_sync_config.synchronous_configured
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-        }
-        else if (strcmp(cmd, "tpdo sync z") == 0)
-        {
-            uint32_t now_ms = HAL_GetTick();
-
-            HAL_StatusTypeDef rz =
-                CANopen_TPDOSyncConfig_Request(
-                    &z_tpdo_sync_config,
-                    now_ms
-                );
-
-            char msg[80];
-
-            int len = snprintf(
-                msg,
-                sizeof(msg),
-                "TPDO SYNC Z REQUEST | Z=%d\r\n",
-                (int)rz
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-        }
-        else if (strcmp(cmd, "measure start20") == 0)
-        {
-            TimingLog_Clear();
-            TimingLog_Start();
-
-            if (CANopen_SYNC_Start(20U) == HAL_OK)
-            {
-                HAL_UART_Transmit(
-                    &huart3,
-                    (uint8_t *)"MEASURE 20MS STARTED\r\n",
-                    strlen("MEASURE 20MS STARTED\r\n"),
-                    HAL_MAX_DELAY
-                );
-            }
-            else
-            {
-                TimingLog_Stop();
-
-                HAL_UART_Transmit(
-                    &huart3,
-                    (uint8_t *)"MEASURE 20MS START FAILED\r\n",
-                    strlen("MEASURE 20MS START FAILED\r\n"),
-                    HAL_MAX_DELAY
-                );
-            }
-        }
-        else if (strcmp(cmd, "measure start10") == 0)
-        {
-            TimingLog_Clear();
-            TimingLog_Start();
-
-            if (CANopen_SYNC_Start(10U) == HAL_OK)
-            {
-                HAL_UART_Transmit(
-                    &huart3,
-                    (uint8_t *)"MEASURE 10MS STARTED\r\n",
-                    strlen("MEASURE 10MS STARTED\r\n"),
-                    HAL_MAX_DELAY
-                );
-            }
-            else
-            {
-                TimingLog_Stop();
-
-                HAL_UART_Transmit(
-                    &huart3,
-                    (uint8_t *)"MEASURE 10MS START FAILED\r\n",
-                    strlen("MEASURE 10MS START FAILED\r\n"),
-                    HAL_MAX_DELAY
-                );
-            }
-        }
-        else if (strcmp(cmd, "measure stop") == 0)
-        {
-            CANopen_SYNC_Stop();
-            TimingLog_Stop();
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)"MEASURE STOPPED\r\n",
-                strlen("MEASURE STOPPED\r\n"),
-                HAL_MAX_DELAY
-            );
-        }
-        else if (strcmp(cmd, "measure status") == 0)
-        {
-            const canopen_sync_state_t *sync = CANopen_SYNC_GetState();
-
-            char msg[220];
-
-            int len = snprintf(
-                msg,
-                sizeof(msg),
-                "MEASURE STATUS | en=%d cycle=%lu period=%lu "
-                "sched=%lu tx=%lu | "
-                "Xrx=%lu Xpos=%ld | "
-                "Zrx=%lu Zpos=%ld | "
-                "log=%d count=%lu\r\n",
-
-                sync ? (int)sync->enabled : -1,
-                sync ? (unsigned long)sync->cycle_count : 0UL,
-                sync ? (unsigned long)sync->period_ms : 0UL,
-                sync ? (unsigned long)sync->scheduled_ts : 0UL,
-                sync ? (unsigned long)sync->tx_complete_ts : 0UL,
-
-                (unsigned long)axis_x.tpdo2_rx_dwt,
-                (long)axis_x.actual_position,
-
-                (unsigned long)axis_z.tpdo2_rx_dwt,
-                (long)axis_z.actual_position,
-
-                (int)TimingLog_IsRunning(),
-                (unsigned long)TimingLog_GetCount()
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-        }
-        else if (strcmp(cmd, "restore tpdo x") == 0)
-        {
-            char msg[100];
-
-            CANopen_NMT_Send(
-                axis_x.node_id,
-                CANOPEN_NMT_PRE_OPERATIONAL
-            );
-
-            HAL_Delay(100);
-
-            HAL_StatusTypeDef r1 =
-                CANopen_SDO_Write8(
-                    axis_x.node_id,
-                    0x1800,
-                    0x02,
-                    0xFF
-                );
-
-            HAL_Delay(50);
-
-            HAL_StatusTypeDef r2 =
-                CANopen_SDO_Write8(
-                    axis_x.node_id,
-                    0x1801,
-                    0x02,
-                    0xFF
-                );
-
-            HAL_Delay(50);
-
-            int len = snprintf(
-                msg,
-                sizeof(msg),
-                "RESTORE X | TPDO1=%d TPDO2=%d\r\n",
-                (int)r1,
-                (int)r2
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-
-            CANopen_NMT_Send(
-                axis_x.node_id,
-                CANOPEN_NMT_START
-            );
-
-            HAL_Delay(100);
-
-            CANopen_SDO_ReadAndPrint(
-                axis_x.node_id,
-                0x1800,
-                0x02,
-                500
-            );
-
-            CANopen_SDO_ReadAndPrint(
-                axis_x.node_id,
-                0x1801,
-                0x02,
-                500
-            );
-        }
-        else if (strcmp(cmd, "restore tpdo z") == 0)
-        {
-            char msg[100];
-
-            CANopen_NMT_Send(
-                axis_z.node_id,
-                CANOPEN_NMT_PRE_OPERATIONAL
-            );
-
-            HAL_Delay(100);
-
-            HAL_StatusTypeDef r1 =
-                CANopen_SDO_Write8(
-                    axis_z.node_id,
-                    0x1800,
-                    0x02,
-                    0xFF
-                );
-
-            HAL_Delay(50);
-
-            HAL_StatusTypeDef r2 =
-                CANopen_SDO_Write8(
-                    axis_z.node_id,
-                    0x1801,
-                    0x02,
-                    0xFF
-                );
-
-            HAL_Delay(50);
-
-            int len = snprintf(
-                msg,
-                sizeof(msg),
-                "RESTORE Z | TPDO1=%d TPDO2=%d\r\n",
-                (int)r1,
-                (int)r2
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-
-            CANopen_NMT_Send(
-                axis_z.node_id,
-                CANOPEN_NMT_START
-            );
-
-            HAL_Delay(100);
-
-            CANopen_SDO_ReadAndPrint(
-                axis_z.node_id,
-                0x1800,
-                0x02,
-                500
-            );
-
-            CANopen_SDO_ReadAndPrint(
-                axis_z.node_id,
-                0x1801,
-                0x02,
-                500
-            );
-        }
-        else if (strcmp(cmd, "test x timed") == 0)
-        {
-            motion_result_t result;
-            motion_timing_result_t timing;
-            char msg[220];
-
-            result = Motion_EnableAxis(
-                &axis_x,
-                1,
-                axis_x.drive_submode_0x3202,
-                1000U
-            );
-
-            if (result != MOTION_RESULT_OK)
-            {
-                int len = snprintf(
-                    msg,
-                    sizeof(msg),
-                    "TIMED X ENABLE FAIL | result=%d\r\n",
-                    (int)result
-                );
-
-                HAL_UART_Transmit(
-                    &huart3,
-                    (uint8_t *)msg,
-                    len,
-                    HAL_MAX_DELAY
-                );
-
-                return;
-            }
-
-            result = Motion_ProfilePositionTimed(
-                &axis_x,
-                46,
-                8U,
-                5000U,
-                &timing
-            );
-
-            int len = snprintf(
-                msg,
-                sizeof(msg),
-                "TIMED X | result=%d start=%ld target=%ld final=%ld "
-                "ack=%lu us first=%lu us reached=%lu us settled=%lu us\r\n",
-                (int)result,
-                (long)timing.start_position,
-                (long)timing.target_position,
-                (long)timing.final_position,
-                (unsigned long)timing.ack_us,
-                (unsigned long)timing.first_motion_us,
-                (unsigned long)timing.target_reached_us,
-                (unsigned long)timing.settled_us
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-        }
-        else if (strcmp(cmd, "test x n30") == 0)
-        {
-            motion_result_t result;
-            motion_timing_result_t timing;
-
-            uint32_t position_raw = 0U;
-            int32_t base_position;
-            int32_t target;
-
-            char msg[240];
-
-            /* Read fresh starting position */
-            if (CANopen_ReadU32(
-                    axis_x.node_id,
-                    0x6064,
-                    0x00,
-                    &position_raw,
-                    500U) != HAL_OK)
-            {
-                const char *fail =
-                    "X N30 ABORT | could not read starting position\r\n";
-
-                HAL_UART_Transmit(
-                    &huart3,
-                    (uint8_t *)fail,
-                    strlen(fail),
-                    HAL_MAX_DELAY
-                );
-
-                return;
-            }
-
-            base_position = (int32_t)position_raw;
-
-            /* Enable X once */
-            result = Motion_EnableAxis(
-                &axis_x,
-                1,
-                axis_x.drive_submode_0x3202,
-                1000U
-            );
-
-            if (result != MOTION_RESULT_OK)
-            {
-                int len = snprintf(
-                    msg,
-                    sizeof(msg),
-                    "X N30 ABORT | enable result=%d\r\n",
-                    (int)result
-                );
-
-                HAL_UART_Transmit(
-                    &huart3,
-                    (uint8_t *)msg,
-                    len,
-                    HAL_MAX_DELAY
-                );
-
-                return;
-            }
-
-            int len = snprintf(
-                msg,
-                sizeof(msg),
-                "X_N30_BEGIN,base=%ld,delta=5,N=30\r\n",
-                (long)base_position
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)msg,
-                len,
-                HAL_MAX_DELAY
-            );
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)
-                "trial,start,target,final,result,ack_us,first_us,reached_us,settled_us\r\n",
-                strlen(
-                "trial,start,target,final,result,ack_us,first_us,reached_us,settled_us\r\n"),
-                HAL_MAX_DELAY
-            );
-
-            for (uint32_t i = 0U; i < 30U; i++)
-            {
-                /*
-                 * Trial 1: base + 5
-                 * Trial 2: base
-                 * Trial 3: base + 5
-                 * ...
-                 */
-                if ((i % 2U) == 0U)
-                    target = base_position + 5;
-                else
-                    target = base_position;
-
-                result = Motion_ProfilePositionTimed(
-                    &axis_x,
-                    target,
-                    8U,
-                    5000U,
-                    &timing
-                );
-
-                len = snprintf(
-                    msg,
-                    sizeof(msg),
-                    "%lu,%ld,%ld,%ld,%d,%lu,%lu,%lu,%lu\r\n",
-                    (unsigned long)(i + 1U),
-                    (long)timing.start_position,
-                    (long)timing.target_position,
-                    (long)timing.final_position,
-                    (int)result,
-                    (unsigned long)timing.ack_us,
-                    (unsigned long)timing.first_motion_us,
-                    (unsigned long)timing.target_reached_us,
-                    (unsigned long)timing.settled_us
-                );
-
-                HAL_UART_Transmit(
-                    &huart3,
-                    (uint8_t *)msg,
-                    len,
-                    HAL_MAX_DELAY
-                );
-
-                /* Abort immediately on any failed trial */
-                if (result != MOTION_RESULT_OK)
-                {
-                    const char *abort =
-                        "X_N30_ABORT\r\n";
-
-                    HAL_UART_Transmit(
-                        &huart3,
-                        (uint8_t *)abort,
-                        strlen(abort),
-                        HAL_MAX_DELAY
-                    );
-
-                    return;
-                }
-
-                HAL_Delay(100);
-            }
-
-            const char *done =
-                "X_N30_COMPLETE\r\n";
-
-            HAL_UART_Transmit(
-                &huart3,
-                (uint8_t *)done,
-                strlen(done),
-                HAL_MAX_DELAY
-            );
-        }
-        else if (strcmp(cmd, "measure start5") == 0)
-        {
-            TimingLog_Clear();
-            TimingLog_Start();
-
-            if (CANopen_SYNC_Start(5U) == HAL_OK)
-            {
-                HAL_UART_Transmit(
-                    &huart3,
-                    (uint8_t *)"MEASURE 5MS STARTED\r\n",
-                    strlen("MEASURE 5MS STARTED\r\n"),
-                    HAL_MAX_DELAY
-                );
-            }
-            else
-            {
-                TimingLog_Stop();
-
-                HAL_UART_Transmit(
-                    &huart3,
-                    (uint8_t *)"MEASURE 5MS START FAILED\r\n",
-                    strlen("MEASURE 5MS START FAILED\r\n"),
-                    HAL_MAX_DELAY
-                );
-            }
-        }
+    if (strcmp(cmd, "log dump") == 0) { TimingLog_DumpUART(); return; }
+    if (strcmp(cmd, "log clear") == 0) { TimingLog_Clear(); last_logged_cycle = 0U; return; }
+    const char *msg = "ERR UNKNOWN COMMAND\r\n";
+    HAL_UART_Transmit(&huart3, (uint8_t *)msg, strlen(msg), 100U);
 }
 void Console_Process(void)
 {
@@ -4102,11 +1673,74 @@ void Console_Process(void)
         return;
     }
 
-    Console_HandleCommand(console_buffer);
-
+    if (console_overflow) Console_Print("ERR COMMAND TOO LONG\r\n");
+    else Console_HandleCommand(console_buffer);
+    console_overflow=false;
     console_index = 0U;
     console_command_ready = false;
 
+}
+/* Shared thread-context drain. The SDO response ring remains separate. */
+void CAN_Driver_ServiceRx(void)
+{
+    can_driver_rx_frame_t f; unsigned budget=CAN_DRIVER_RX_RING_SIZE;
+    CANopen_SYNC_CheckTimeout();
+    static uint32_t last_drops;
+    static bool sync_fault_reported;
+    uint32_t drops=CAN_Driver_GetRxDroppedCount();
+    if (drops!=last_drops) {
+        last_drops=drops; motion_armed=false; ++boot_epoch;
+        CANopen_SYNC_Stop(); verified_pdo_mode=PDO_MODE_UNKNOWN;
+        axis_x.bench_window_valid=false; axis_z.bench_window_valid=false;
+        axis_x.bench_reference_validated=false; axis_z.bench_reference_validated=false;
+        Motion_AuthFault(&axis_x); Motion_AuthFault(&axis_z);
+        Console_Print("ERR RX DROP | DISARMED REFS INVALID; STOP NOT VERIFIED\r\n");
+    }
+    while (budget-- && CAN_Driver_PopRxTimestamped(&f)) {
+        if (f.header.IDE==CAN_ID_STD && f.header.RTR==CAN_RTR_DATA && f.header.DLC==1U &&
+            (f.header.StdId==0x701U || f.header.StdId==0x703U)) {
+            unsigned i=f.header.StdId==0x701U?0U:1U; axis_t *a=i?&axis_z:&axis_x;
+            a->heartbeat_last_seen_ms=f.rx_tick_ms; a->nmt_state=f.data[0];
+            if (f.data[0]==0U) {
+                ++boot_count[i]; ++boot_epoch; motion_armed=false;
+                CANopen_SYNC_Stop(); verified_pdo_mode=PDO_MODE_UNKNOWN;
+                a->homed=false; a->bench_reference_validated=false; a->bench_window_valid=false;
+                a->current_mode=0; a->statusword=0; a->cia402_state=CIA402_STATE_UNKNOWN;
+                a->latest_tpdo_ms=0; a->tpdo1_last_seen_ms=0; a->tpdo2_last_seen_ms=0;
+                a->tpdo1_rx_dwt=0; a->tpdo2_rx_dwt=0; a->tpdo1_valid=a->tpdo2_valid=false;
+                Motion_AuthDisable(&axis_x); Motion_AuthDisable(&axis_z);
+                Console_Print(i?"BOOT-UP Z | DISARMED REF_INVALID\r\n":"BOOT-UP X | DISARMED REF_INVALID\r\n");
+            }
+        }
+        CANopen_UpdateAxisFromTPDO1(&axis_x,&f.header,f.data,f.dwt_timestamp,f.rx_tick_ms);
+        CANopen_UpdateAxisFromTPDO1(&axis_z,&f.header,f.data,f.dwt_timestamp,f.rx_tick_ms);
+        CANopen_UpdateAxisFromTPDO2(&axis_x,&f.header,f.data,f.dwt_timestamp,f.rx_tick_ms);
+        CANopen_UpdateAxisFromTPDO2(&axis_z,&f.header,f.data,f.dwt_timestamp,f.rx_tick_ms);
+    }
+    if (CANopen_SYNC_IsEnabled() && (!Console_HbFresh(&axis_x) || !Console_HbFresh(&axis_z) ||
+        axis_x.nmt_state!=0x05U || axis_z.nmt_state!=0x05U ||
+        !Console_PowerOff(&axis_x) || !Console_PowerOff(&axis_z) || motion_armed)) {
+        CANopen_SYNC_Stop(); Console_InvalidatePdoState();
+        Motion_AuthFault(&axis_x); Motion_AuthFault(&axis_z);
+        Console_Print("ERR SYNC DIAGNOSTIC | state changed; scheduler stopped; STOP NOT VERIFIED\r\n");
+    }
+    if (CANopen_SYNC_HasTxFault() && !sync_fault_reported) {
+        sync_fault_reported=true; Console_InvalidatePdoState();
+        Console_Print("ERR SYNC FAULT | disarmed; inspect CAN and pending mailbox\r\n");
+    } else if (!CANopen_SYNC_HasTxFault()) sync_fault_reported=false;
+    if (motion_armed) {
+        axis_t *axes[]={&axis_x,&axis_z};
+        for (unsigned i=0;i<2;i++) {
+            axis_t *a=axes[i];
+            if (a->bench_window_valid && (!Console_HbFresh(a) || a->nmt_state!=0x05U ||
+                a->cia402_state==CIA402_STATE_FAULT || a->cia402_state==CIA402_STATE_FAULT_REACTION_ACTIVE)) {
+                motion_armed=false; ++boot_epoch;
+                a->bench_window_valid=false; a->bench_reference_validated=false;
+                Motion_AuthFault(a); Motion_AuthDisable(axes[1U-i]);
+                Console_Print("ERR LINK/DRIVE | DISARMED; STOP NOT VERIFIED\r\n"); break;
+            }
+        }
+    }
 }
 void Stage2b_HandleFailure(void)
 {
@@ -4152,7 +1786,7 @@ void TimingLog_DumpUART(void)
         msg,
         sizeof(msg),
         "LOG_BEGIN,count=%lu\r\n"
-        "cycle,sync_req,sync_tx,x1_rx,x2_rx,x1_pos,x2_pos,flags\r\n",
+        "cycle,sync_req,sync_tx,x1_rx,x2_rx,x1_pos,x2_pos,flags,target_valid_mask,x_target,z_target\r\n",
         (unsigned long)count
     );
 
@@ -4176,7 +1810,7 @@ void TimingLog_DumpUART(void)
         len = snprintf(
             msg,
             sizeof(msg),
-            "%lu,%lu,%lu,%lu,%lu,%ld,%ld,%u\r\n",
+            "%lu,%lu,%lu,%lu,%lu,%ld,%ld,%u,%u,%ld,%ld\r\n",
             (unsigned long)entry->cycle,
             (unsigned long)entry->sync_request_dwt,
             (unsigned long)entry->sync_tx_complete_dwt,
@@ -4184,7 +1818,10 @@ void TimingLog_DumpUART(void)
             (unsigned long)entry->x2_tpdo2_rx_dwt,
             (long)entry->x1_position,
             (long)entry->x2_position,
-            entry->flags
+            (unsigned)entry->flags,
+            (unsigned)entry->target_valid_mask,
+            (long)entry->x_target,
+            (long)entry->z_target
         );
 
         HAL_UART_Transmit(
@@ -4293,716 +1930,18 @@ int main(void)
       Error_Handler();
   }
 
-  HAL_Delay(100);
-  /* =========================================================
-   * STAGE 2a EXPECTED CANopen IDs
-   *
-   * Informational only.
-   * Does not communicate with or modify either drive.
-   * =========================================================
-   */
-
-  CANopen_PrintExpectedIds(axis_x.node_id);
-  CANopen_PrintExpectedIds(axis_z.node_id);
-  /* X AXIS CHARACTERIZATION - READ ONLY
-   * Physical X axis = Node 1.
-   */
-  /* Device type */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1000, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1018, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1018, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1018, 0x02, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1018, 0x03, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1018, 0x04, 500);
-
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x6041, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x6061, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x605A, 0x00, 500);
-  /* X-axis stopping configuration — read only */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x605D, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x6084, 0x00, 500);
-  /* Quick Stop Deceleration — read only */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x6085, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x3202, 0x00, 500);
-  uint32_t drive_submode = 0;
-
-  if (CANopen_ReadU32(
-          axis_x.node_id,
-          0x3202,
-          0x00,
-          &drive_submode,
-          500) == HAL_OK)
-  {
-      axis_x.drive_submode_0x3202 = drive_submode;
-  }
-  /* =========================================================
-  * X PDO MAPPING DISCOVERY - READ ONLY *
-  * =========================================================
-   */
-
-  /* RPDO1 communication */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1400, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1400, 0x02, 500);
-
-  /* RPDO1 mapping */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1600, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1600, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1600, 0x02, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1600, 0x03, 500);
-
-  /* TPDO1 communication */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1800, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1800, 0x02, 500);
-
-  /* TPDO1 mapping */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1A00, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1A00, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1A00, 0x02, 500);
-
-  /* RPDO2 communication */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1401, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1401, 0x02, 500);
-
-  /* RPDO2 mapping */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1601, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1601, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1601, 0x02, 500);
-
-  /* TPDO2 communication */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1801, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1801, 0x02, 500);
-
-  /* TPDO2 mapping */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1A01, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1A01, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1A01, 0x02, 500);
-  HAL_Delay(100);
-  /* =========================================================
-   * X STM32 SDO RTT BASELINE
-   * Node 1 = X
-   * Object 0x6041:00 Statusword
-   * N = 20
-   * READ ONLY
-   * =========================================================
-   */
-
-  uint32_t x_rtt_us = 0;
-  uint32_t x_rtt_sum = 0;
-  uint32_t x_rtt_min = 0xFFFFFFFF;
-  uint32_t x_rtt_max = 0;
-  uint32_t x_rtt_ok = 0;
-
-  char x_rtt_msg[120];
-
-  for (uint32_t i = 0; i < 20; i++)
-  {
-	  if (CANopen_MeasureSDORTT(
-	          axis_x.node_id,
-	          0x6041,
-	          0x00,
-	          &x_rtt_us,
-	          500) == HAL_OK)
-      {
-          int len = snprintf(
-              x_rtt_msg,
-              sizeof(x_rtt_msg),
-              "X SDO RTT %lu = %lu us\r\n",
-              (unsigned long)(i + 1),
-              (unsigned long)x_rtt_us
-          );
-
-          HAL_UART_Transmit(
-              &huart3,
-              (uint8_t *)x_rtt_msg,
-              len,
-              HAL_MAX_DELAY
-          );
-
-          x_rtt_sum += x_rtt_us;
-
-          if (x_rtt_us < x_rtt_min)
-              x_rtt_min = x_rtt_us;
-
-          if (x_rtt_us > x_rtt_max)
-              x_rtt_max = x_rtt_us;
-
-          x_rtt_ok++;
-      }
-
-      HAL_Delay(20);
-  }
-
-  if (x_rtt_ok > 0)
-  {
-      uint32_t x_rtt_avg = x_rtt_sum / x_rtt_ok;
-
-      int len = snprintf(
-          x_rtt_msg,
-          sizeof(x_rtt_msg),
-          "X STM32 RTT RESULT | N=%lu MIN=%lu us AVG=%lu us MAX=%lu us\r\n",
-          (unsigned long)x_rtt_ok,
-          (unsigned long)x_rtt_min,
-          (unsigned long)x_rtt_avg,
-          (unsigned long)x_rtt_max
-      );
-
-      HAL_UART_Transmit(
-          &huart3,
-          (uint8_t *)x_rtt_msg,
-          len,
-          HAL_MAX_DELAY
-      );
-  }
-#if 0
-  /* Put Node 1 into Pre-Operational */
-  TxHeader.StdId = 0x000;
-  TxHeader.ExtId = 0;
-  TxHeader.RTR = CAN_RTR_DATA;
-  TxHeader.IDE = CAN_ID_STD;
-  TxHeader.DLC = 2;
-  TxHeader.TransmitGlobalTime = DISABLE;
-
-  TxData[0] = 0x80;
-  TxData[1] = axis_x.node_id;
-
-  HAL_CAN_AddTxMessage(
-      &hcan1,
-      &TxHeader,
-      TxData,
-      &TxMailbox
-  );
-  HAL_Delay(100);
-
-
-  /* =========================================================
-   * STM32 SDO RTT BASELINE
-   * Node 1 is Pre-Operational
-   * Read-only: 0x6041 Statusword
-   * =========================================================
-   */
-
-  #define SDO_RTT_SAMPLES 20
-
-  uint32_t rtt_us = 0;
-  uint32_t rtt_sum = 0;
-  uint32_t rtt_min = 0xFFFFFFFF;
-  uint32_t rtt_max = 0;
-  uint32_t rtt_ok = 0;
-
-  char rtt_msg[120];
-
-  for (uint32_t i = 0; i < SDO_RTT_SAMPLES; i++)
-  {
-      if (CANopen_MeasureSDORTT(
-    		    axis_x.node_id,
-    		    0x6041,
-              0x00,
-              &rtt_us,
-              500) == HAL_OK)
-      {
-          int len = snprintf(
-              rtt_msg,
-              sizeof(rtt_msg),
-              "SDO RTT %lu = %lu us\r\n",
-              (unsigned long)(i + 1),
-              (unsigned long)rtt_us
-          );
-
-          HAL_UART_Transmit(
-              &huart3,
-              (uint8_t *)rtt_msg,
-              len,
-              HAL_MAX_DELAY
-          );
-
-          rtt_sum += rtt_us;
-
-          if (rtt_us < rtt_min)
-              rtt_min = rtt_us;
-
-          if (rtt_us > rtt_max)
-              rtt_max = rtt_us;
-
-          rtt_ok++;
-      }
-
-      HAL_Delay(20);
-  }
-
-  if (rtt_ok > 0)
-  {
-      uint32_t rtt_avg = rtt_sum / rtt_ok;
-
-      int len = snprintf(
-          rtt_msg,
-          sizeof(rtt_msg),
-          "SDO RTT RESULT | N=%lu MIN=%lu us AVG=%lu us MAX=%lu us\r\n",
-          (unsigned long)rtt_ok,
-          (unsigned long)rtt_min,
-          (unsigned long)rtt_avg,
-          (unsigned long)rtt_max
-      );
-
-      HAL_UART_Transmit(
-          &huart3,
-          (uint8_t *)rtt_msg,
-          len,
-          HAL_MAX_DELAY
-      );
-  }
-  /* NMT Start Node 1 */
-  /* =========================================================
-   * SYNC OBJECT DISCOVERY - READ ONLY
-   * Node 1 is still Pre-Operational
-   * =========================================================
-   */
-
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1005, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1006, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1007, 0x00, 500);
-
-  HAL_Delay(100);
-  /* your existing NMT code */
-  /* =========================================================
-   * TEMPORARY PDO FEEDBACK TIMERS
-   * Node 1 is still Pre-Operational here.
-   * =========================================================
-   */
-
-  /* TPDO1 Event Timer = 100 ms */
-  CANopen_SDO_Write16(axis_x.node_id, 0x1800, 0x05, 100);
-  HAL_Delay(50);
-
-  /* TPDO2 Event Timer = 100 ms */
-  CANopen_SDO_Write16(axis_x.node_id, 0x1801, 0x05, 100);
-  HAL_Delay(50);
-
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x6041, 0x00, 500);
-
-  char startup_msg[] = "STM32 PDO TEST READY\r\n";
-  HAL_UART_Transmit(
-      &huart3,
-      (uint8_t *)startup_msg,
-      strlen(startup_msg),
-      HAL_MAX_DELAY
-  );
-
-  HAL_Delay(100);
-
-  /* Start Node 1 */
-  TxHeader.StdId = 0x000;
-  TxHeader.ExtId = 0;
-  TxHeader.RTR = CAN_RTR_DATA;
-  TxHeader.IDE = CAN_ID_STD;
-  TxHeader.DLC = 2;
-  TxHeader.TransmitGlobalTime = DISABLE;
-
-  TxData[0] = 0x01;
-  TxData[1] = axis_x.node_id;
-
-  HAL_CAN_AddTxMessage(
-      &hcan1,
-      &TxHeader,
-      TxData,
-      &TxMailbox
-  );
-  /* Give Node 1 a moment to enter Operational */
-  HAL_Delay(100);
-
-
-  /* =========================================================
-   * ONE-SHOT TPDO1 RTR REQUEST
-   * Requests TPDO1 COB-ID 0x181.
-   * Does not command motor motion.
-   * =========================================================
-   */
-  CAN_TxHeaderTypeDef rtrHeader = {0};
-  uint32_t rtrMailbox;
-  uint8_t rtrData[1] = {0};
-
-  rtrHeader.StdId = axis_x.tpdo1_cob_id;
-  rtrHeader.ExtId = 0;
-  rtrHeader.IDE = CAN_ID_STD;
-  rtrHeader.RTR = CAN_RTR_REMOTE;
-  rtrHeader.DLC = 0;
-  rtrHeader.TransmitGlobalTime = DISABLE;
-
-  HAL_CAN_AddTxMessage(
-      &hcan1,
-      &rtrHeader,
-      rtrData,
-      &rtrMailbox
-  );
-#endif
-#if 0
-  /* =========================================================
-   * ARCHIVED PDO DISCOVERY
-   *
-   * Mapping discovery already completed.
-   * Keep available for diagnostics only.
-   * Do not run automatically at startup.
-   * =========================================================
-   */
-
-  /* RPDO1 communication */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1400, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1400, 0x02, 500);
-
-  /* RPDO1 mapping */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1600, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1600, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1600, 0x02, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1600, 0x03, 500);
-
-  /* TPDO1 communication */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1800, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1800, 0x02, 500);
-
-  /* TPDO1 mapping */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1A00, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1A00, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1A00, 0x02, 500);
-  /* =========================================================
-   * RPDO2 / TPDO2 READ-ONLY DISCOVERY
-   * =========================================================
-   */
-
-  /* RPDO2 communication parameters */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1401, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1401, 0x02, 500);
-
-  /* RPDO2 mapping */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1601, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1601, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1601, 0x02, 500);
-
-  /* TPDO2 communication parameters */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1801, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1801, 0x02, 500);
-
-  /* TPDO2 mapping */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1A01, 0x00, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1A01, 0x01, 500);
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x1A01, 0x02, 500);
-#endif
-  /* Vendor-specific RPDO1 object — READ ONLY */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x3202, 0x00, 500);
-  /* Verify current mode */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x6061, 0x00, 500);
-
-#if 0
-/* Old Profile Velocity safety write - disabled for passive Stage 2b boot */
-CANopen_SDO_Write32(axis_x.node_id, 0x60FF, 0x00, 0);
-HAL_Delay(50);
-#endif
-  /* Verify Profile Velocity target really is zero */
-  uint32_t velocity_target = 0xFFFFFFFF;
-  if (CANopen_ReadU32(axis_x.node_id, 0x60FF, 0x00,
-                      &velocity_target, 500) == HAL_OK)
-  {
-      char verify_msg[100];
-
-      int verify_len = snprintf(
-          verify_msg,
-          sizeof(verify_msg),
-          "SAFETY CHECK | 0x60FF = 0x%08lX\r\n",
-          velocity_target
-      );
-
-      HAL_UART_Transmit(
-          &huart3,
-          (uint8_t *)verify_msg,
-          verify_len,
-          HAL_MAX_DELAY
-      );
-  }
-  else
-  {
-      char fail_msg[] =
-          "SAFETY CHECK FAILED | Could not verify 0x60FF\r\n";
-
-      HAL_UART_Transmit(
-          &huart3,
-          (uint8_t *)fail_msg,
-          strlen(fail_msg),
-          HAL_MAX_DELAY
-      );
-  }
-
-  /* Re-read Motor Drive Submode Select */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x3202, 0x00, 500);
-
-  /* Read current Statusword */
-  CANopen_SDO_ReadAndPrint(axis_x.node_id, 0x6041, 0x00, 500);
-  /* =========================================================
-   * ARCHIVED / KNOWN-GOOD SDO PROFILE POSITION TEST
-   *
-   * Disabled while validating PDO communication.
-   * Re-enable only when intentionally testing the old
-   * SDO-driven motion path.
-   * =========================================================
-   */
-  /* KEEP ALL YOUR EXISTING PROFILE POSITION CODE HERE */
-  /* =========================================================
-   * TEMPORARY LAB CHECK - Z AXIS / NODE 3
-   * READ ONLY
-   * =========================================================
-   */
-  CANopen_PrintExpectedIds(axis_z.node_id);
-  (void)CANopen_VerifyNodeReadOnly(axis_z.node_id);
-  (void)CANopen_VerifyPDOIds(axis_z.node_id);
+  Console_Print("BUILD | " FIRMWARE_BUILD_NAME " | PP + DISABLED-DRIVE SYNC DIAGNOSTIC | DISARMED | SYNC OFF | CSP BLOCKED\r\n");
+  Console_Print("SUPERVISED BENCH ONLY | verify physical clearance; support Z before disable\r\n");
   /* USER CODE END 2 */
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-#if 0
-/* =========================================================
- * LAB-ONLY PROFILE POSITION MOTION TEST
- *
- * Disabled by default.
- * Firmware must never start motion automatically after boot.
- * =========================================================
- */
-
-motion_result_t motion_result;
-
-/* Enable X through CiA402 state-driven transitions */
-motion_result = Motion_EnableAxis(
-    &axis_x,
-    1,                              /* Profile Position mode */
-    axis_x.drive_submode_0x3202,
-    1000);
-
-if (motion_result == MOTION_RESULT_OK)
-{
-    /*
-     * Execute Profile Position command.
-     * Handshake is handled inside Motion_ProfilePosition():
-     *
-     * new setpoint
-     * → acknowledge = 1
-     * → clear new setpoint
-     * → acknowledge = 0
-     * → target reached
-     */
-    motion_result = Motion_ProfilePosition(
-        &axis_x,
-        41,
-        8,
-        5000);
-}
-
-/*
- * Any timeout / communication error / drive fault leaves
- * safety_gate_ok false and prevents another motion command.
- */
-
-#endif
-  while (1)
-  {
-	  Console_Process();
-	  SyncGroup_Update(
-	      &sync_group,
-	      HAL_GetTick()
-	  );
-	  CANopen_SYNC_CheckTimeout();
-	  /* Propagate a latched SYNC TX fault to the group. */
-	  if (CANopen_SYNC_HasTxFault())
-	  {
-	      SyncGroup_Abort(
-	          &sync_group,
-	          SYNC_GROUP_FLAG_SYNC_TX_FAILED
-	      );
-	  }
-
-	  Stage2b_HandleFailure();
-
-	  uint32_t now_ms = HAL_GetTick();
-
-	  (void)CANopen_TPDOSyncConfig_Process(
-	      &x_tpdo_sync_config,
-	      &axis_x,
-	      now_ms,
-	      500U
-	  );
-
-	  (void)CANopen_TPDOSyncConfig_Process(
-	      &z_tpdo_sync_config,
-	      &axis_z,
-	      now_ms,
-	      500U
-	  );
-    /* USER CODE BEGIN 3 */
-	  can_driver_rx_frame_t rx_frame;
-
-	  if (CAN_Driver_PopRxTimestamped(&rx_frame))
-	  {
-	      RxHeader = rx_frame.header;
-
-	      memcpy(
-	          RxData,
-	          rx_frame.data,
-	          sizeof(RxData)
-	      );
-
-	      uint32_t rx_dwt_timestamp =
-	          rx_frame.dwt_timestamp;
-	      if ((RxHeader.IDE == CAN_ID_STD) &&
-	          (RxHeader.RTR == CAN_RTR_DATA) &&
-	          (RxHeader.StdId >= 0x700U) &&
-	          (RxHeader.StdId <= 0x77FU) &&
-	          (RxHeader.DLC == 1U))
-
-	      {
-	          uint8_t node_id = (uint8_t)(RxHeader.StdId - 0x700);
-	          uint8_t nmt_state = RxData[0];
-	          static uint32_t last_hb_ms[128] = {0};
-
-	          uint32_t heartbeat_now_ms = HAL_GetTick();
-	          uint32_t period_ms = 0;
-
-	          if (last_hb_ms[node_id] != 0)
-	          {
-	        	  period_ms = heartbeat_now_ms - last_hb_ms[node_id];
-	          }
-	          last_hb_ms[node_id] = heartbeat_now_ms;
-	          if ((axis_x.node_id != 0U) &&
-	              (node_id == axis_x.node_id))
-	          {
-	              axis_x.heartbeat_last_seen_ms = heartbeat_now_ms;
-	              axis_x.nmt_state = nmt_state;
-
-	              /* A drive restart invalidates the previous position reference. */
-	              if (nmt_state == 0x00U)
-	              {
-	                  /* Drive restart: previous reference is no longer trusted. */
-	                  axis_x.homed = false;
-	                  axis_x.bench_reference_validated = false;
-                  x_ref_observation_valid = false;
-
-	                  /* Revoke authorization without inventing a new fault.
-	                     Existing latched software faults remain latched. */
-                  motion_armed = false;
-                  Motion_AuthDisable(&axis_x);
-	              }
-	          }
-
-	          if ((axis_z.node_id != 0U) &&
-	              (node_id == axis_z.node_id))
-	          {
-	              axis_z.heartbeat_last_seen_ms = heartbeat_now_ms;
-	              axis_z.nmt_state = nmt_state;
-              if (nmt_state == 0x00U) {
-                  axis_z.homed = false;
-                  axis_z.bench_reference_validated = false;
-                  ref_observation_valid[1] = false;
-                  Motion_AuthDisable(&axis_z);
-              }
-	          }
-	          const char *state_str;
-
-	          switch (nmt_state)
-	          {
-	              case 0x00:
-	                  state_str = "BOOT-UP";
-	                  break;
-
-	              case 0x04:
-	                  state_str = "STOPPED";
-	                  break;
-
-	              case 0x05:
-	                  state_str = "OPERATIONAL";
-	                  break;
-
-	              case 0x7F:
-	                  state_str = "PRE-OPERATIONAL";
-	                  break;
-
-	              default:
-	                  state_str = "UNKNOWN";
-	                  break;
-	          }
-
-	          if ((node_id == axis_x.node_id) ||
-	              (node_id == axis_z.node_id))
-	          {
-	              char hb_msg[120];
-
-	              int hb_len = snprintf(
-	                  hb_msg,
-	                  sizeof(hb_msg),
-	                  "HEARTBEAT | Node=%u | CAN ID=0x%03lX | State=0x%02X (%s) | t=%lu ms | period=%lu ms\r\n",
-	                  node_id,
-	                  RxHeader.StdId,
-	                  nmt_state,
-	                  state_str,
-	                  (unsigned long)heartbeat_now_ms,
-	                  (unsigned long)period_ms
-	              );
-
-	              HAL_UART_Transmit(
-	                  &huart3,
-	                  (uint8_t *)hb_msg,
-	                  hb_len,
-	                  HAL_MAX_DELAY
-	              );
-	          }
-	      }
-	      if (0)
-	      {
-	          for (uint8_t i = 0; i < RxHeader.DLC; i++)
-	          {
-	              char byte_msg[8];
-
-	              int byte_len = snprintf(
-	                  byte_msg,
-	                  sizeof(byte_msg),
-	                  " %02X",
-	                  RxData[i]
-	              );
-
-	              HAL_UART_Transmit(
-	                  &huart3,
-	                  (uint8_t *)byte_msg,
-	                  byte_len,
-	                  HAL_MAX_DELAY
-	              );
-	          }
-
-	          char newline[] = "\r\n";
-
-	          HAL_UART_Transmit(
-	              &huart3,
-	              (uint8_t *)newline,
-	              2,
-	              HAL_MAX_DELAY
-	          );
-	      }
-	      CANopen_UpdateAxisFromTPDO1(
-	          &axis_x,
-	          &RxHeader,
-	          RxData,
-	          rx_dwt_timestamp);
-
-	      CANopen_UpdateAxisFromTPDO1(
-	          &axis_z,
-	          &RxHeader,
-	          RxData,
-	          rx_dwt_timestamp);
-
-	      CANopen_UpdateAxisFromTPDO2(
-	          &axis_x,
-	          &RxHeader,
-	          RxData,
-	          rx_dwt_timestamp);
-
-	      CANopen_UpdateAxisFromTPDO2(
-	          &axis_z,
-	          &RxHeader,
-	          RxData,
-	          rx_dwt_timestamp);
-	      TimingLog_TryRecordCurrentCycle();
-		  }
+  while (1) {
+      CAN_Driver_ServiceRx();
+      Console_Process();
+      CAN_Driver_ServiceRx();
+      if (!CANopen_SYNC_IsEnabled()) TimingLog_Stop();
+      else TimingLog_TryRecordCurrentCycle();
+  /* USER CODE BEGIN 3 */
   /* USER CODE END 3 */
 }
 }
@@ -5323,14 +2262,14 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 
         if ((c == '\r') || (c == '\n'))
         {
-            if ((console_index > 0U) &&
+            if ((console_index > 0U || console_overflow) &&
                 (!console_command_ready))
             {
                 console_buffer[console_index] = '\0';
                 console_command_ready = true;
             }
         }
-        else if (!console_command_ready)
+        else if (!console_command_ready && !console_overflow)
         {
             if (console_index <
                 (sizeof(console_buffer) - 1U))
@@ -5339,7 +2278,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
             }
             else
             {
-                console_index = 0U;
+                console_overflow = true;
             }
         }
 

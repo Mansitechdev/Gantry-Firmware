@@ -57,6 +57,9 @@ def load_log(filename):
                     "x1_pos": int(row["x1_pos"]),
                     "x2_pos": int(row["x2_pos"]),
                     "flags": int(row["flags"]),
+                    "target_valid_mask": int(row.get("target_valid_mask") or 0),
+                    "x_target": int(row["x_target"]) if int(row.get("target_valid_mask") or 0) & 1 else None,
+                    "z_target": int(row["z_target"]) if int(row.get("target_valid_mask") or 0) & 2 else None,
                 }
             )
         except (ValueError, TypeError):

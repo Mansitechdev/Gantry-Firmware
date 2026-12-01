@@ -5,6 +5,8 @@
 #include <stdbool.h>
 
 #define TIMING_LOG_CAPACITY 2048U
+#define TIMING_LOG_TARGET_X 1U
+#define TIMING_LOG_TARGET_Z 2U
 
 typedef struct
 {
@@ -19,6 +21,10 @@ typedef struct
     int32_t x2_position;
 
     uint8_t flags;
+    /* Valid only for axes in target_valid_mask. X/Z, not X1/X2. */
+    uint8_t target_valid_mask;
+    int32_t x_target;
+    int32_t z_target;
 } timing_log_entry_t;
 
 void TimingLog_Init(void);

@@ -2,6 +2,7 @@
 #include "axis.h"
 #include "motion_control.h"
 #include "lab_motion_limits.h"
+#include "canopen_sync.h"
 #include <string.h>
 /*
  * Temporary isolated bxCAN loopback test.
@@ -39,11 +40,9 @@ static void CAN_Driver_RecordTxFailure(
     bool policy_ok,
     HAL_StatusTypeDef status)
 {
-	if (tx_failure_valid)
-	{
-	    return;
-	}
-	tx_last_failure.timestamp = HAL_GetTick();
+    if (tx_last_failure.failure_count != UINT32_MAX)
+        ++tx_last_failure.failure_count;
+    tx_last_failure.timestamp = HAL_GetTick();
     tx_last_failure.cob_id = header->StdId;
     tx_last_failure.dlc = header->DLC;
     tx_last_failure.free_mb = free_mb;
@@ -52,100 +51,6 @@ static void CAN_Driver_RecordTxFailure(
     tx_last_failure.policy_ok = policy_ok ? 1U : 0U;
     tx_last_failure.hal_status = (uint32_t)status;
     tx_failure_valid = true;
-}
-static bool x_target_write_armed = false;
-#if defined(LAB_X_TARGET_RECONCILE_ENABLE) && \
-    (LAB_X_TARGET_RECONCILE_ENABLE != 0U)
-static uint32_t x_target_write_expected = 0U;
-#endif
-bool CAN_Driver_ArmXTargetWrite(uint32_t expected_raw)
-{
-#if (LAB_X_TARGET_RECONCILE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U)
-    if (Motion_GetAuthState(&axis_x) != MOTION_AUTH_DISABLED ||
-        axis_x.safety_gate_ok || axis_x.nmt_state != 0x05U)
-        return false;
-    x_target_write_expected = expected_raw;
-    x_target_write_armed = true;
-    return true;
-#else
-    (void)expected_raw;
-    return false;
-#endif
-}
-void CAN_Driver_CancelXTargetWrite(void)
-{
-    x_target_write_armed = false;
-}
-/* Z-only, one-shot SDO permit. No enabling controlword is authorized. */
-static bool z_prep_write_armed = false;
-#if (LAB_Z_PREP_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U) && \
-    (LAB_Z_WINDOW_CONFIRMED == 1U)
-static uint16_t z_prep_write_index;
-static uint8_t z_prep_write_sub;
-static uint32_t z_prep_write_value;
-static bool ZPrepPolicyIdle(void)
-{
-    return axis_z.nmt_state == 0x7FU &&
-        Motion_GetAuthState(&axis_z) == MOTION_AUTH_DISABLED &&
-        Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
-        !axis_z.safety_gate_ok && !axis_x.safety_gate_ok;
-}
-#endif
-bool CAN_Driver_ArmZPrepWrite(uint16_t index, uint8_t sub, uint32_t value)
-{
-    z_prep_write_armed = false;
-#if (LAB_Z_PREP_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U) && \
-    (LAB_Z_WINDOW_CONFIRMED == 1U) && (CAN_TX_LEVEL == CAN_TX_LEVEL_MOTION)
-    const bool allowed =
-        (index == 0x6040U && sub == 0U && value == 0U) ||
-        (index == 0x60FFU && sub == 0U && value == 0U) ||
-        (index == 0x607AU && sub == 0U && Motion_ZBenchWindowContains((int32_t)value)) ||
-        (index == 0x607DU && sub == 1U && value == (uint32_t)(int32_t)LAB_Z_BENCH_MIN) ||
-        (index == 0x607DU && sub == 2U && value == (uint32_t)(int32_t)LAB_Z_BENCH_MAX);
-    if (!allowed || !ZPrepPolicyIdle()) return false;
-    z_prep_write_index = index;
-    z_prep_write_sub = sub;
-    z_prep_write_value = value;
-    z_prep_write_armed = true;
-    return true;
-#else
-    (void)index; (void)sub; (void)value;
-    return false;
-#endif
-}
-void CAN_Driver_CancelZPrepWrite(void)
-{
-    z_prep_write_armed = false;
-}
-/* One-shot authorization for exact CSP 20 ms SDOs, nodes X/Z only. */
-static bool csp_period_write_armed = false;
-#if (LAB_CSP_PERIOD_WRITE_ENABLE == 1U) && (CAN_TX_LEVEL == CAN_TX_LEVEL_CONFIG)
-static uint8_t csp_period_write_node = 0U;
-static uint8_t csp_period_write_sub = 0U;
-static uint8_t csp_period_write_value = 0U;
-#endif
-bool CAN_Driver_ArmCSPPeriodWrite(uint8_t node_id, uint8_t subindex, uint8_t value)
-{
-#if (LAB_CSP_PERIOD_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U) && \
-    (CAN_TX_LEVEL == CAN_TX_LEVEL_CONFIG)
-    axis_t *a = node_id == 1U ? &axis_x : (node_id == 3U ? &axis_z : NULL);
-    if (a == NULL || a->nmt_state != 0x7FU || a->safety_gate_ok ||
-        Motion_GetAuthState(a) != MOTION_AUTH_DISABLED ||
-        !((subindex == 1U && value == 20U) ||
-          (subindex == 2U && value == 0xFDU))) return false;
-    csp_period_write_node = node_id;
-    csp_period_write_sub = subindex;
-    csp_period_write_value = value;
-    csp_period_write_armed = true;
-    return true;
-#else
-    (void)node_id; (void)subindex; (void)value;
-    return false;
-#endif
-}
-void CAN_Driver_CancelCSPPeriodWrite(void)
-{
-    csp_period_write_armed = false;
 }
 static volatile uint32_t rx_head = 0U;
 static volatile uint32_t rx_tail = 0U;
@@ -224,6 +129,7 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
     }
 
     uint32_t timestamp = DWT->CYCCNT;
+    uint32_t tick = HAL_GetTick();
 
     CAN_RxHeaderTypeDef header;
     uint8_t data[8];
@@ -258,6 +164,7 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
         }
 
         sdo_ring[sdo_head].dwt_timestamp = timestamp;
+        sdo_ring[sdo_head].rx_tick_ms = tick;
 
         sdo_head = next_sdo_head;
 
@@ -276,6 +183,7 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
         rx_ring[rx_head].data[i] = data[i];
     }
     rx_ring[rx_head].dwt_timestamp = timestamp;
+    rx_ring[rx_head].rx_tick_ms = tick;
     rx_head = next_head;
 }
 HAL_StatusTypeDef CAN_Driver_Start(CAN_HandleTypeDef *hcan)
@@ -323,345 +231,124 @@ HAL_StatusTypeDef CAN_Driver_Start(CAN_HandleTypeDef *hcan)
 }
 /* All CAN writes from the application must pass this single policy boundary.
  * WARNING: calls directly to HAL_CAN_AddTxMessage bypass this policy. */
+static uint32_t CAN_Driver_LE32(const uint8_t *d)
+{
+    return (uint32_t)d[0] | ((uint32_t)d[1] << 8) |
+           ((uint32_t)d[2] << 16) | ((uint32_t)d[3] << 24);
+}
+static bool CAN_Driver_PowerStageOff(const axis_t *a)
+{
+    return (a->statusword & 0x0010U) == 0U &&
+           (a->cia402_state == CIA402_STATE_SWITCH_ON_DISABLED ||
+            a->cia402_state == CIA402_STATE_READY_TO_SWITCH_ON);
+}
+static bool CAN_Driver_ConfigAllowed(const axis_t *a, const uint8_t *d)
+{
+    /* R4: scoped writes, not arbitrary SDO downloads. The transaction owner
+     * must obtain fresh disabled-state feedback before opening this scope. */
+    if (!a->config_write_active || a->safety_gate_ok ||
+        Motion_GetAuthState(a) != MOTION_AUTH_DISABLED ||
+        !CAN_Driver_PowerStageOff(a) ||
+        (a->nmt_state != 0x05U && a->nmt_state != 0x7FU)) return false;
+    uint16_t index = (uint16_t)d[1] | ((uint16_t)d[2] << 8);
+    uint32_t value = CAN_Driver_LE32(d + 4);
+    if (d[0] == 0x23U) {
+        if (index == 0x60FFU && d[3] == 0U) return value == 0U;
+        if (index == 0x607AU && d[3] == 0U)
+            return a->bench_window_valid && a->bench_reference_validated &&
+                   (int32_t)value == a->actual_position &&
+                   (int32_t)value >= a->bench_min && (int32_t)value <= a->bench_max;
+        if (index == 0x607DU && (d[3] == 1U || d[3] == 2U))
+            return a->bench_window_valid && a->bench_reference_validated &&
+                   a->bench_min < a->bench_max &&
+                   a->actual_position >= a->bench_min && a->actual_position <= a->bench_max &&
+                   (int32_t)value == (d[3] == 1U ? a->bench_min : a->bench_max);
+    }
+    /* These are reserved for the later PDO/SYNC configuration owner. */
+    if (d[0] != 0x2FU || d[5] != 0U || d[6] != 0U || d[7] != 0U ||
+        a->nmt_state != 0x7FU) return false;
+    if (index == 0x60C2U) return d[3] == 1U ? (d[4] == 10U || d[4] == 20U) :
+                                  d[3] == 2U && d[4] == 0xFDU;
+    if (d[3] != 2U) return false;
+    if (index == 0x1400U) return d[4] == 255U; /* RPDO1 stays asynchronous. */
+    return (index == 0x1401U || index == 0x1800U || index == 0x1801U) &&
+           (d[4] == 1U || d[4] == 255U);
+}
 static bool CAN_Driver_IsAllowed(const CAN_TxHeaderTypeDef *h, const uint8_t *d)
 {
-	if (h->IDE != CAN_ID_STD || h->RTR != CAN_RTR_DATA || h->DLC > 8U)
+    if (h == NULL || d == NULL || h->IDE != CAN_ID_STD || h->RTR != CAN_RTR_DATA)
         return false;
-#if CAN_LOOPBACK_TEST == 1U
-
-    /*
-     * TEMPORARY: X RPDO1 internal-loopback test.
-     *
-     * Exact frame:
-     * CAN ID: 0x201
-     * DLC:    7
-     * Data:   00 00 01 09 00 00 00
-     *
-     * Controlword = 0x0000
-     * Mode        = 1
-     * Submode     = 9
-     *
-     * No motor movement is requested.
-     */
-
-    if (h->StdId == 0x201U &&
-        h->DLC == 7U &&
-        d[0] == 0x00U &&
-        d[1] == 0x00U &&
-        d[2] == 0x01U &&
-        d[3] == 0x09U &&
-        d[4] == 0x00U &&
-        d[5] == 0x00U &&
-        d[6] == 0x00U)
-    {
-        return true;
+    const uint32_t id = h->StdId;
+    /* R6: SYNC has its own global scheduler authorization; no motion gate. */
+    if (id == CANOPEN_SYNC_COB_ID)
+        return h->DLC == 0U && CANopen_SYNC_IsEnabled() &&
+               !CANopen_SYNC_HasTxFault() && !CANopen_SYNC_GetState()->tx_pending;
+    if (id == 0x601U || id == 0x603U) {
+        if (h->DLC != 8U) return false;
+        /* R1: expedited SDO upload only. */
+        if (d[0] == 0x40U) return CAN_Driver_LE32(d + 4) == 0U;
+        return CAN_Driver_ConfigAllowed(id == 0x601U ? &axis_x : &axis_z, d);
     }
-    /* TEMPORARY: Z RPDO2 internal loopback only. */
-    if (h->StdId == 0x303U &&
-        h->DLC == 8U &&
-        d[0] == 0x00U &&
-        d[1] == 0x00U &&
-        d[2] == 0x00U &&
-        d[3] == 0x00U &&
-        d[4] == 0x00U &&
-        d[5] == 0x00U &&
-        d[6] == 0x00U &&
-        d[7] == 0x00U)
-    {
-        return true;
+    /* R3: addressed start/pre-op, never broadcast or reset. Do not remove
+     * the PDO stopping path by entering pre-op with a live power stage. */
+    if (id == 0U) {
+        if (h->DLC != 2U || (d[1] != 1U && d[1] != 3U)) return false;
+        const axis_t *a = d[1] == 1U ? &axis_x : &axis_z;
+        if (d[0] == 0x01U) return true;
+        return d[0] == 0x80U && CAN_Driver_PowerStageOff(a) &&
+               Motion_GetAuthState(a) == MOTION_AUTH_DISABLED && !a->safety_gate_ok;
     }
-    /* TEMPORARY: Z RPDO1, isolated internal loopback only. */
-    if (h->StdId == 0x203U &&
-        h->DLC == 7U &&
-        d[0] == 0x00U &&
-        d[1] == 0x00U &&
-        d[2] == 0x01U &&
-        d[3] == 0x09U &&
-        d[4] == 0x00U &&
-        d[5] == 0x00U &&
-        d[6] == 0x00U)
-    {
-        return true;
-    }
-    /*
-     * TEMPORARY: X RPDO2 internal-loopback test.
-     * CAN ID 0x301, DLC 8.
-     * Synthetic target position = 0.
-     * Synthetic profile velocity = 0.
-     * Only permitted in the isolated loopback test.
-     */
-    if (h->StdId == 0x301U &&
-        h->DLC == 8U &&
-        d[0] == 0x00U &&
-        d[1] == 0x00U &&
-        d[2] == 0x00U &&
-        d[3] == 0x00U &&
-        d[4] == 0x00U &&
-        d[5] == 0x00U &&
-        d[6] == 0x00U &&
-        d[7] == 0x00U)
-    {
-        return true;
-    }
-#endif
-    /* Read-only expedited SDO upload, only Nodes 1 and 3. */
-    if (h->DLC == 8U && (h->StdId == 0x601U || h->StdId == 0x603U) &&
-        d[0] == 0x40U && d[4] == 0U && d[5] == 0U &&
-        d[6] == 0U && d[7] == 0U)
-        return true;
-#if (CAN_TX_LEVEL == CAN_TX_LEVEL_CONFIG)
-#if (LAB_CSP_PERIOD_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U)
-    if (csp_period_write_armed && h->DLC == 8U &&
-        h->StdId == (uint32_t)(0x600U + csp_period_write_node) &&
-        (csp_period_write_node == 1U || csp_period_write_node == 3U) &&
-        d[0] == 0x2FU && d[1] == 0xC2U && d[2] == 0x60U &&
-        d[3] == csp_period_write_sub && d[4] == csp_period_write_value &&
-        d[5] == 0U && d[6] == 0U && d[7] == 0U)
-    {
-        axis_t *a = csp_period_write_node == 1U ? &axis_x : &axis_z;
-        if (a->nmt_state == 0x7FU && !a->safety_gate_ok &&
-            Motion_GetAuthState(a) == MOTION_AUTH_DISABLED)
-        {
-            csp_period_write_armed = false;
-            return true;
-        }
-    }
-#endif
-#if (LAB_PDO_TYPE_WRITE_ENABLE == 1U)
-    /* Restrict downloads to PDO transmission-type objects, subindex 2.
-     * These write operations require a separately selected CONFIG build. */
-    if (h->DLC == 8U && (h->StdId == 0x601U || h->StdId == 0x603U) &&
-        (d[0] == 0x2FU) && d[2] == 0x14U &&
-        (d[1] == 0x00U || d[1] == 0x01U) && d[3] == 0x02U &&
-        (d[4] == 1U || d[4] == 255U) &&
-        d[5] == 0U && d[6] == 0U && d[7] == 0U)
-        return true;
-    if (h->DLC == 8U && (h->StdId == 0x601U || h->StdId == 0x603U) &&
-        (d[0] == 0x2FU) && d[2] == 0x18U &&
-        (d[1] == 0x00U || d[1] == 0x01U) && d[3] == 0x02U &&
-        (d[4] == 1U || d[4] == 255U) &&
-        d[5] == 0U && d[6] == 0U && d[7] == 0U)
-        return true;
-#endif /* LAB_PDO_TYPE_WRITE_ENABLE */
-#if (LAB_PDO_TYPE_WRITE_ENABLE == 1U)
-    /* Only individually addressed NMT Start, Stop and Pre-operational. */
-    if (h->StdId == 0x000U && h->DLC == 2U &&
-        (d[1] == 1U || d[1] == 3U) &&
-        (d[0] == 0x01U || d[0] == 0x02U || d[0] == 0x80U))
-        return true;
-#endif /* LAB_PDO_TYPE_WRITE_ENABLE */
-#elif CAN_TX_LEVEL == CAN_TX_LEVEL_MOTION
-#if (LAB_Z_PREP_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U) && \
-    (LAB_Z_WINDOW_CONFIRMED == 1U)
-    if (z_prep_write_armed && h->StdId == 0x603U && h->DLC == 8U &&
-        d[0] == (z_prep_write_index == 0x6040U ? 0x2BU : 0x23U) &&
-        d[3] == z_prep_write_sub &&
-        d[1] == (uint8_t)(z_prep_write_index & 0xFFU) &&
-        d[2] == (uint8_t)(z_prep_write_index >> 8))
-    {
-        uint32_t v = (uint32_t)d[4] | ((uint32_t)d[5] << 8) |
-            ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
-        if (v == z_prep_write_value && ZPrepPolicyIdle())
-        {
-            z_prep_write_armed = false;
-            return true;
-        }
-    }
-#endif
-#if (LAB_X_TARGET_RECONCILE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U)
-    /* Consume exactly one expedited 32-bit SDO download to X:0x607A:00.
-     * Does not authorize controlword writes, Z writes, or general SDOs.
-     * The caller must independently verify disabled state and target bounds. */
-    if (x_target_write_armed && h->StdId == 0x601U && h->DLC == 8U &&
-        d[0] == 0x23U && d[1] == 0x7AU && d[2] == 0x60U && d[3] == 0x00U)
-    {
-        uint32_t value = (uint32_t)d[4] | ((uint32_t)d[5] << 8) |
-                         ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
-        if (value == x_target_write_expected &&
-            Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
-            !axis_x.safety_gate_ok && axis_x.nmt_state == 0x05U)
-        {
-            x_target_write_armed = false;
-            return true;
-        }
-    }
-#endif
-
-    /* Individual NMT Start: X, and Z only when compiled in.
-     * No broadcast commands are permitted. */
-    if (h->StdId == 0x000U &&
-        h->DLC == 2U &&
-        d[0] == 0x01U &&
-        (d[1] == 1U
-#if defined(ENABLE_Z_MOTION) && ENABLE_Z_MOTION
-         || d[1] == 3U
-#endif
-        ))
-    {
-        return true;
-    }
-
     const axis_t *a = NULL;
-    bool is_rpdo1 = false;
-    if (h->StdId == axis_x.rpdo1_cob_id || h->StdId == axis_x.rpdo2_cob_id)
-        a = &axis_x;
-    else if (h->StdId == axis_z.rpdo1_cob_id || h->StdId == axis_z.rpdo2_cob_id)
-        a = &axis_z;
-    if (a != NULL) {
-    	/*
-    	     * Restricted Quick Stop request.
-    	     * Controlword 0x0002 requests a CiA 402 Quick Stop.
-    	     *
-    	     * This permission is independent of the movement safety gate.
-    	     * It does not authorize movement.
-    	     */
-    	    if (h->StdId == a->rpdo1_cob_id &&
-    	        h->DLC == 7U)
-    	    {
-    	        uint16_t controlword =
-    	            (uint16_t)d[0] |
-    	            ((uint16_t)d[1] << 8);
-    	        uint32_t submode =
-    	            (uint32_t)d[3] |
-    	            ((uint32_t)d[4] << 8) |
-    	            ((uint32_t)d[5] << 16) |
-    	            ((uint32_t)d[6] << 24);
-    	        if (controlword == 0x0002U &&
-    	            d[2] == 1U &&
-    	            submode == a->drive_submode_0x3202)
-    	        {
-    	            return true;
-    	        }
-    	    }
-        /* Controlled stop/shutdown requests remain available even if disarmed
-         * or fault-latched. These are NOT safety-rated emergency stops. */
-        if (h->StdId == a->rpdo1_cob_id && h->DLC == 7U &&
-            d[2] == 1U)
-        {
-            uint16_t cw = (uint16_t)d[0] | ((uint16_t)d[1] << 8);
-            uint32_t submode = (uint32_t)d[3] |
-                ((uint32_t)d[4] << 8) | ((uint32_t)d[5] << 16) |
-                ((uint32_t)d[6] << 24);
-            if ((cw == 0x0006U || cw == 0x010FU) &&
-                submode == a->drive_submode_0x3202)
-                return true;
+    if (id == 0x201U || id == 0x301U) a = &axis_x;
+    else if (id == 0x203U || id == 0x303U) a = &axis_z;
+    else return false;
+    motion_auth_state_t auth = Motion_GetAuthState(a);
+    if (id == a->rpdo1_cob_id && h->DLC == 7U) {
+        uint16_t cw = (uint16_t)d[0] | ((uint16_t)d[1] << 8);
+        uint32_t submode = CAN_Driver_LE32(d + 3);
+        if (submode != a->drive_submode_0x3202) return false;
+        bool same_mode = a->current_mode != 0 && (int8_t)d[2] == a->current_mode;
+        /* R2: stop access is independent of arm/auth/gate. Halt carries
+         * Enable Operation bits, so it must not enable an inactive drive. */
+        if (same_mode && (cw == 0x0006U || cw == 0x0002U)) return true;
+        if (same_mode && cw == 0x010FU &&
+            a->cia402_state == CIA402_STATE_OPERATION_ENABLED) return true;
+        if (same_mode && (cw == 0x0000U || cw == 0x0080U))
+            return a->fault_reset_active && !Motion_IsSystemArmed() &&
+                   auth == MOTION_AUTH_FAULT && !a->safety_gate_ok &&
+                   a->cia402_state == CIA402_STATE_FAULT && (a->statusword & 0x0010U) == 0U;
+        /* R5: verified PP initialization may select mode 1 on Shutdown.
+         * All subsequent controlwords must match the verified mode. */
+        /* In this checkpoint SYNC is a disabled-drive diagnostic only. */
+        if (CANopen_SYNC_IsEnabled() || !Motion_IsPermitted(a) || !a->prepared ||
+            a->nmt_state != 0x05U || a->requested_mode != 1 || d[2] != 1U)
+            return false;
+        if (auth == MOTION_AUTH_INITIALIZING && !a->safety_gate_ok) {
+            if (cw == 0x0006U) return CAN_Driver_PowerStageOff(a);
+            if (!same_mode) return false;
+            if (cw == 0x0007U) return a->cia402_state == CIA402_STATE_READY_TO_SWITCH_ON;
+            return cw == 0x000FU && a->cia402_state == CIA402_STATE_SWITCHED_ON &&
+                   Motion_IsEnableSequenceActive(a);
         }
-        if (!Motion_IsPermitted(a))
-            return false;
-        is_rpdo1 = (h->StdId == a->rpdo1_cob_id);
-        /*
-         * Restricted CiA 402 initialization.
-         * No position or velocity targets are permitted here.
-         */
-        if (Motion_GetAuthState(a) == MOTION_AUTH_INITIALIZING)
-        {
-            if (!is_rpdo1 || h->DLC != 7U)
-                return false;
-
-            /* Profile Position mode only. */
-            if (d[2] != 1U)
-                return false;
-
-            /* Require the drive-specific submode to match. */
-            uint32_t submode =
-                (uint32_t)d[3] |
-                ((uint32_t)d[4] << 8) |
-                ((uint32_t)d[5] << 16) |
-                ((uint32_t)d[6] << 24);
-
-            if (submode != a->drive_submode_0x3202)
-                return false;
-
-            uint16_t cw =
-                (uint16_t)d[0] |
-                ((uint16_t)d[1] << 8);
-
-            /* Initial CiA 402 transitions. */
-            if (cw == 0x0006U || cw == 0x0007U)
-                return true;
-
-            /*
-             * Enable Operation is allowed only after
-             * Motion_EnableAxis has verified SWITCHED ON.
-             */
-            if (cw == 0x000FU)
-            {
-                return Motion_IsEnableSequenceActive(a) &&
-                       a->cia402_state == CIA402_STATE_SWITCHED_ON;
-            }
-
-            return false;
-        }
-        /*
-         * Normal RPDO commands require completed
-         * initialization and an open safety gate.
-         */
-        if (!a->safety_gate_ok)
-            return false;
-        if (Motion_GetAuthState(a) != MOTION_AUTH_READY &&
-            Motion_GetAuthState(a) != MOTION_AUTH_MOVING)
-            return false;
-        if (is_rpdo1)
-        {
-            if (h->DLC != 7U)
-                return false;
-            /* RPDO1 must request Profile Position mode. */
-            if (d[2] != 1U)
-                return false;
-            uint16_t controlword =
-                (uint16_t)d[0] |
-                ((uint16_t)d[1] << 8);
-            /* Permit only the expected CiA 402 controlwords. */
-            if (controlword != 0x0006U &&  /* Shutdown */
-                controlword != 0x0007U &&  /* Switch on */
-                controlword != 0x000FU &&  /* Enable operation */
-                controlword != 0x001FU &&  /* New setpoint */
-                controlword != 0x010FU)    /* Halt */
-            {
-                return false;
-            }
-            return true;
-        }
-        /* RPDO2 contains target position and profile velocity. */
-        /* Never accept position targets during initialization or fault. */
-        motion_auth_state_t auth_state = Motion_GetAuthState(a);
-        if (auth_state != MOTION_AUTH_READY &&
-            auth_state != MOTION_AUTH_MOVING)
-        {
-            return false;
-        }
-        return (h->DLC == 8U);
+        return same_mode && a->safety_gate_ok &&
+               (auth == MOTION_AUTH_READY || auth == MOTION_AUTH_MOVING) &&
+               a->cia402_state == CIA402_STATE_OPERATION_ENABLED &&
+               (cw == 0x001FU || cw == 0x000FU);
     }
-    /* No SYNC unless both axes are independently authorized. */
-    if (h->StdId == 0x080U && h->DLC == 0U &&
-        Motion_IsPermitted(&axis_x) && axis_x.safety_gate_ok &&
-        Motion_IsPermitted(&axis_z) && axis_z.safety_gate_ok)
-        return true;
-#endif
+    if (id == a->rpdo2_cob_id && h->DLC == 8U) {
+        int32_t target = (int32_t)CAN_Driver_LE32(d);
+        uint32_t velocity = CAN_Driver_LE32(d + 4);
+        return !CANopen_SYNC_IsEnabled() && Motion_IsPermitted(a) && a->prepared && a->safety_gate_ok &&
+               a->nmt_state == 0x05U && a->current_mode == 1 && a->requested_mode == 1 &&
+               a->cia402_state == CIA402_STATE_OPERATION_ENABLED &&
+               (auth == MOTION_AUTH_READY || auth == MOTION_AUTH_MOVING) &&
+               a->bench_window_valid && a->bench_reference_validated &&
+               target >= a->bench_min && target <= a->bench_max &&
+               velocity > 0U && velocity <= MOTION_LAB_MAX_VELOCITY;
+    }
     return false;
 }
-HAL_StatusTypeDef CAN_Driver_WaitTxFree(
-    uint32_t timeout_ms
-)
-{
-    if (__get_IPSR() != 0U ||
-        __get_PRIMASK() != 0U)
-    {
-        return HAL_ERROR;
-    }
-
-    uint32_t start = HAL_GetTick();
-
-    while (HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) == 0U)
-    {
-        if ((uint32_t)(HAL_GetTick() - start) >= timeout_ms)
-        {
-            return HAL_TIMEOUT;
-        }
-    }
-
-    return HAL_OK;
-}
+__attribute__((weak)) void CAN_Driver_ServiceRx(void) {}
 HAL_StatusTypeDef CAN_Driver_Transmit(
     CAN_HandleTypeDef *hcan,
     CAN_TxHeaderTypeDef *tx_header,
@@ -690,60 +377,43 @@ HAL_StatusTypeDef CAN_Driver_Transmit(
         return HAL_ERROR;
     }
 #endif
-    /*
-     * Serialize CAN TX access between the main loop
-     * and interrupt context.
-     *
-     * Save the previous interrupt state so that this
-     * function also works when called from an ISR.
-     */
-    primask = __get_PRIMASK();
-    __disable_irq();
-    /*
-     * Keep authorization and mailbox submission
-     * inside the same critical section.
-     */
-    if (!CAN_Driver_IsAllowed(tx_header, data))
-    {
-        CAN_Driver_RecordTxFailure(
-            hcan,
-            tx_header,
-            HAL_CAN_GetTxMailboxesFreeLevel(hcan),
-            false,
-            HAL_ERROR
-        );
-
+    /* Never wait with interrupts masked or inside an ISR. Recheck both the
+     * policy and mailbox availability atomically at the actual enqueue. */
+    const bool may_wait = __get_IPSR() == 0U && __get_PRIMASK() == 0U &&
+                          __get_BASEPRI() == 0U;
+    const uint32_t start = HAL_GetTick();
+    uint32_t attempts = 0U;
+    for (;;) {
+        if (may_wait) CAN_Driver_ServiceRx();
+        primask = __get_PRIMASK();
+        __disable_irq();
+        uint32_t free_mb = HAL_CAN_GetTxMailboxesFreeLevel(hcan);
+        if (!CAN_Driver_IsAllowed(tx_header, data) ||
+            !CANopen_SYNC_GateAllowsTx(tx_header, data)) {
+            CAN_Driver_RecordTxFailure(hcan, tx_header, free_mb, false, HAL_ERROR);
+            __set_PRIMASK(primask);
+            return HAL_ERROR;
+        }
+        /* Logical reservation: leave one mailbox available for the timer
+         * ISR while SYNC is active. The check and enqueue are atomic. */
+        uint32_t reserve = CANopen_SYNC_IsEnabled() &&
+            tx_header->StdId != CANOPEN_SYNC_COB_ID ? 1U : 0U;
+        if (free_mb > reserve) {
+            status = HAL_CAN_AddTxMessage(hcan, tx_header, data, mailbox);
+            if (status != HAL_OK)
+                CAN_Driver_RecordTxFailure(hcan, tx_header, free_mb, true, status);
+            __set_PRIMASK(primask);
+            return status;
+        }
+        /* Iteration cap is a secondary escape if SysTick is not advancing. */
+        if (!may_wait || (uint32_t)(HAL_GetTick() - start) >= 2U || ++attempts >= 100000U) {
+            status = may_wait ? HAL_TIMEOUT : HAL_BUSY;
+            CAN_Driver_RecordTxFailure(hcan, tx_header, free_mb, true, status);
+            __set_PRIMASK(primask);
+            return status;
+        }
         __set_PRIMASK(primask);
-        return HAL_ERROR;
     }
-    /*
-     * HAL_CAN_AddTxMessage is non-blocking.
-     * It requests transmission through an available
-     * CAN TX mailbox.
-     */
-    uint32_t free_mb =
-        HAL_CAN_GetTxMailboxesFreeLevel(hcan);
-
-    status = HAL_CAN_AddTxMessage(
-        hcan,
-        tx_header,
-        data,
-        mailbox
-    );
-
-    if (status != HAL_OK)
-    {
-        CAN_Driver_RecordTxFailure(
-            hcan,
-            tx_header,
-            free_mb,
-            true,
-            status
-        );
-    }
-    /* Restore the previous interrupt state. */
-    __set_PRIMASK(primask);
-    return status;
 }
 HAL_StatusTypeDef CAN_Driver_Receive(
     CAN_HandleTypeDef *hcan,

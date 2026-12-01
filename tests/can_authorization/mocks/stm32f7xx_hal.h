@@ -12,9 +12,11 @@ typedef enum {
 
 typedef struct {
     uint32_t StdId;
+    uint32_t ExtId;
     uint32_t IDE;
     uint32_t RTR;
     uint32_t DLC;
+    uint32_t TransmitGlobalTime;
 } CAN_TxHeaderTypeDef;
 
 typedef struct {
@@ -65,6 +67,24 @@ typedef struct {
 #define CAN_IT_LAST_ERROR_CODE      (1U << 6)
 
 #define CAN1 ((void *)0x1)
+#define DISABLE 0U
+#define CAN_FLAG_RQCP0 1U
+#define CAN_FLAG_RQCP1 2U
+#define CAN_FLAG_RQCP2 4U
+extern uint32_t test_completion_flags;
+#define __HAL_CAN_GET_FLAG(h, f) ((void)(h), (test_completion_flags & (f)))
+#define CAN_TX_MAILBOX0 1U
+#define CAN_TX_MAILBOX1 2U
+#define CAN_TX_MAILBOX2 4U
+#define HAL_CAN_STATE_LISTENING 2U
+#define HAL_CAN_ERROR_BOF 0x00000004U
+#define HAL_CAN_ERROR_TX_ALST0 0x00000800U
+#define HAL_CAN_ERROR_TX_TERR0 0x00001000U
+#define HAL_CAN_ERROR_TX_ALST1 0x00002000U
+#define HAL_CAN_ERROR_TX_TERR1 0x00004000U
+#define HAL_CAN_ERROR_TX_ALST2 0x00008000U
+#define HAL_CAN_ERROR_TX_TERR2 0x00010000U
+HAL_StatusTypeDef HAL_CAN_AbortTxRequest(CAN_HandleTypeDef *, uint32_t);
 
 typedef struct {
     uint32_t CYCCNT;
@@ -93,6 +113,8 @@ uint32_t HAL_GetTick(void);
 uint32_t HAL_CAN_GetError(CAN_HandleTypeDef *);
 uint32_t HAL_CAN_GetTxMailboxesFreeLevel(CAN_HandleTypeDef *);
 uint32_t __get_IPSR(void);
+uint32_t __get_BASEPRI(void);
+void HAL_Delay(uint32_t);
 uint32_t __get_PRIMASK(void);
 void __disable_irq(void);
 void __set_PRIMASK(uint32_t);

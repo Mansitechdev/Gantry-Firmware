@@ -1,0 +1,90 @@
+#include "canopen_sync.h"
+#include "can_driver.h"
+#include <stdio.h>
+#include <stdbool.h>
+extern CAN_HandleTypeDef hcan1;
+extern uint32_t test_free_mailboxes, test_completion_flags, test_abort_count;
+static unsigned passed, failed, sync_sent, target_sent;
+static bool fail_enqueue;
+static uint32_t chosen_mailbox;
+static void verdict(const char *name, bool ok) {
+    printf("%s: %s\n",ok?"PASS":"FAIL",name); if(ok) ++passed; else ++failed;
+}
+/* Isolated bus stub: success represents enqueue only; callbacks are injected
+ * explicitly below. This is not the production R5 authorization policy. */
+HAL_StatusTypeDef CAN_Driver_Transmit(CAN_HandleTypeDef *h, CAN_TxHeaderTypeDef *hdr,
+                                       uint8_t *d, uint32_t *mb) {
+    (void)h;
+    if (!CANopen_SYNC_GateAllowsTx(hdr,d) || fail_enqueue) return HAL_ERROR;
+    *mb=chosen_mailbox;
+    if (hdr->StdId==0x80U) ++sync_sent;
+    if (hdr->StdId==0x301U || hdr->StdId==0x303U) ++target_sent;
+    return HAL_OK;
+}
+static void init(void) {
+    CANopen_SYNC_Init(); hcan1.State=HAL_CAN_STATE_LISTENING; hcan1.ErrorCode=0;
+    test_free_mailboxes=3U; test_completion_flags=0; test_abort_count=0;
+    chosen_mailbox=CAN_TX_MAILBOX0; sync_sent=target_sent=0; fail_enqueue=false;
+    DWT->CYCCNT=0;
+}
+static void tick(unsigned n) { while(n--) { DWT->CYCCNT+=1000U; CANopen_SYNC_TimerTick(); } }
+int main(void) {
+    const canopen_sync_state_t *s=CANopen_SYNC_GetState(); canopen_sync_cycle_t cycle={0};
+    init(); verdict("invalid target masks refused",CANopen_SYNC_StartTargetGated(0)==HAL_ERROR && CANopen_SYNC_StartTargetGated(4)==HAL_ERROR);
+    test_completion_flags=CAN_FLAG_RQCP0;
+    verdict("idle mailbox with unresolved IRQ cannot start",CANopen_SYNC_StartTargetGated(3)==HAL_BUSY);
+    test_completion_flags=0;
+    verdict("paired gated start",CANopen_SYNC_StartTargetGated(3)==HAL_OK);
+    verdict("queue X does not confirm X",CANopen_SYNC_QueueTarget(1,10,30)==HAL_OK && s->pending_target==1 && s->confirmed_targets==0);
+    verdict("second target cannot reuse pending mailbox",CANopen_SYNC_QueueTarget(2,20,30)==HAL_BUSY);
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX1);
+    verdict("unrelated callback cannot confirm target",s->pending_target==1 && s->confirmed_targets==0);
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
+    verdict("matching callback confirms X",s->pending_target==0 && s->confirmed_targets==1);
+    verdict("duplicate X refused",CANopen_SYNC_QueueTarget(1,11,30)==HAL_BUSY);
+    test_completion_flags=CAN_FLAG_RQCP0;
+    verdict("unprocessed completion prevents reuse",CANopen_SYNC_QueueTarget(2,20,30)==HAL_BUSY);
+    test_completion_flags=0; chosen_mailbox=CAN_TX_MAILBOX1;
+    verdict("queue Z is not completion",CANopen_SYNC_QueueTarget(2,20,30)==HAL_OK && s->confirmed_targets==1);
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX1);
+    verdict("both targets confirmed",s->confirmed_targets==3 && target_sent==2);
+    tick(9); verdict("no SYNC before timer deadline",sync_sent==0);
+    chosen_mailbox=CAN_TX_MAILBOX2; tick(1);
+    verdict("both confirmations permit exactly one SYNC",sync_sent==1 && s->tx_pending && s->cycle_count==1 && s->completed_cycle_count==0 && s->confirmed_targets==0);
+    verdict("queued SYNC is not completed-cycle evidence",!CANopen_SYNC_GetCompletedCycle(&cycle));
+    verdict("next target blocked until SYNC TXOK",CANopen_SYNC_QueueTarget(1,10,30)==HAL_BUSY);
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX2);
+    verdict("completed cycle snapshot",CANopen_SYNC_GetCompletedCycle(&cycle) && cycle.cycle==1 && cycle.completed_dwt==DWT->CYCCNT);
+    tick(10); verdict("old confirmations cannot authorize next SYNC",sync_sent==1 && CANopen_SYNC_HasTxFault() && !s->enabled);
+    init(); CANopen_SYNC_StartTargetGated(3); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0); tick(10);
+    verdict("partial confirmation suppresses SYNC",sync_sent==0 && CANopen_SYNC_HasTxFault());
+    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); tick(10);
+    verdict("late target aborts once and suppresses SYNC",sync_sent==0 && test_abort_count==1 && s->pending_target==1 && CANopen_SYNC_HasTxFault());
+    verdict("reset refuses pending target",CANopen_SYNC_ResetFault()==HAL_BUSY);
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
+    verdict("late completion cannot clear fault or confirm",s->confirmed_targets==0 && CANopen_SYNC_HasTxFault() && !s->pending_target);
+    verdict("explicit reset only after ownership released",CANopen_SYNC_ResetFault()==HAL_OK);
+    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnTxAbort(CAN_TX_MAILBOX0); tick(10);
+    verdict("target abort suppresses SYNC",sync_sent==0 && CANopen_SYNC_HasTxFault() && !s->pending_target);
+    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnCanError(HAL_CAN_ERROR_TX_TERR0); tick(10);
+    verdict("target terminal error suppresses SYNC",sync_sent==0 && CANopen_SYNC_HasTxFault() && !s->pending_target);
+    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnCanError(HAL_CAN_ERROR_BOF); tick(10);
+    verdict("bus-off aborts pending target",sync_sent==0 && CANopen_SYNC_HasTxFault() && test_abort_count==1);
+    init(); CANopen_SYNC_StartTargetGated(1); fail_enqueue=true;
+    verdict("enqueue failure latches fault",CANopen_SYNC_QueueTarget(1,0,30)==HAL_ERROR && CANopen_SYNC_HasTxFault());
+    init(); CANopen_SYNC_StartTargetGated(2); CANopen_SYNC_QueueTarget(2,0,30); CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0); tick(10);
+    verdict("single-axis gate works",sync_sent==1 && s->tx_pending);
+    init(); CANopen_SYNC_StartTargetGated(1); CAN_TxHeaderTypeDef h={.StdId=0x80,.DLC=0}; uint8_t data[8]={0};
+    verdict("raw SYNC cannot bypass target gate",!CANopen_SYNC_GateAllowsTx(&h,data));
+    h.StdId=0x301; h.DLC=8; verdict("raw target cannot bypass scope",!CANopen_SYNC_GateAllowsTx(&h,data));
+    h.StdId=0x601; verdict("unrelated traffic blocked during gate",!CANopen_SYNC_GateAllowsTx(&h,data));
+    CANopen_SYNC_QueueTarget(1,0,30); h.StdId=0x201; h.DLC=7; data[0]=2;
+    verdict("approved stop cancels gate before enqueue",CANopen_SYNC_GateAllowsTx(&h,data) && !s->enabled && CANopen_SYNC_HasTxFault() && test_abort_count==1);
+    tick(10); verdict("no SYNC after stop",sync_sent==0);
+    cycle=(canopen_sync_cycle_t){.cycle=1,.period_ms=10,.scheduled_dwt=100,.completed_dwt=120};
+    verdict("current feedback time accepted",CANopen_SYNC_FeedbackIsCurrent(&cycle,130,140,1000));
+    verdict("pre-completion, future, stale feedback rejected",!CANopen_SYNC_FeedbackIsCurrent(&cycle,119,140,1000)&&!CANopen_SYNC_FeedbackIsCurrent(&cycle,150,140,1000)&&!CANopen_SYNC_FeedbackIsCurrent(&cycle,130,10100,1000));
+    cycle.scheduled_dwt=UINT32_MAX-10U; cycle.completed_dwt=UINT32_MAX-2U;
+    verdict("DWT wrap accepted for current cycle",CANopen_SYNC_FeedbackIsCurrent(&cycle,2,5,1000));
+    printf("\nSYNC gate Results: %u passed, %u failed\n",passed,failed); return failed?1:0;
+}
