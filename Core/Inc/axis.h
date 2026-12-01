@@ -1,0 +1,77 @@
+#ifndef AXIS_H
+#define AXIS_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "cia402.h"
+
+#define AXIS_X1_EXPECTED_NODE_ID   1U
+#define AXIS_X2_EXPECTED_NODE_ID   2U
+#define AXIS_STAGE2A_CONFIGURED    0U
+/* Physical bench state right now */
+#define AXIS_X2_CURRENT_NODE_ID    1U
+
+#define AXIS_RPDO1_COB_ID(node_id) (0x200U + (node_id))
+#define AXIS_TPDO1_COB_ID(node_id) (0x180U + (node_id))
+#define AXIS_RPDO2_COB_ID(node_id) (0x300U + (node_id))
+#define AXIS_TPDO2_COB_ID(node_id) (0x280U + (node_id))
+
+typedef struct
+{
+    uint8_t node_id;
+
+    uint16_t rpdo1_cob_id;
+    uint16_t rpdo2_cob_id;
+    uint16_t tpdo1_cob_id;
+    uint16_t tpdo2_cob_id;
+
+    uint16_t statusword;
+    cia402_state_t cia402_state;
+
+    int8_t current_mode;
+    int32_t actual_position;
+
+    uint32_t heartbeat_last_seen_ms;
+
+    uint8_t nmt_state;
+
+    uint32_t latest_tpdo_ms;
+    uint32_t tpdo2_last_seen_ms;
+
+    uint32_t tpdo1_rx_dwt;
+    uint32_t tpdo2_rx_dwt;
+
+    uint32_t drive_submode_0x3202;
+
+    bool safety_gate_ok;
+    /* Position reference status */
+    bool homed;
+    /* True only after the bench position reference has been validated. */
+    bool bench_reference_validated;
+} axis_t;
+
+#define AXIS_INIT(node)                      \
+{                                            \
+    .node_id = (node),                       \
+    .rpdo1_cob_id = AXIS_RPDO1_COB_ID(node), \
+    .rpdo2_cob_id = AXIS_RPDO2_COB_ID(node), \
+    .tpdo1_cob_id = AXIS_TPDO1_COB_ID(node), \
+    .tpdo2_cob_id = AXIS_TPDO2_COB_ID(node), \
+    .statusword = 0U,                        \
+    .cia402_state = CIA402_STATE_UNKNOWN,    \
+    .current_mode = 0,                       \
+    .actual_position = 0,                    \
+    .heartbeat_last_seen_ms = 0U,            \
+    .nmt_state = 0U,                         \
+    .latest_tpdo_ms = 0U,                    \
+    .tpdo2_last_seen_ms = 0U,                \
+    .tpdo1_rx_dwt = 0U,                      \
+    .tpdo2_rx_dwt = 0U,                      \
+    .drive_submode_0x3202 = 0U,              \
+    .safety_gate_ok = false,                 \
+    .homed = false,                          \
+    .bench_reference_validated = false       \
+}
+
+
+#endif

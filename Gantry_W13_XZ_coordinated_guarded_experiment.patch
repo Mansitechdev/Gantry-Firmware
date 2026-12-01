@@ -1,0 +1,289 @@
+--- a/Core/Inc/lab_motion_limits.h
++++ b/Core/Inc/lab_motion_limits.h
+@@ -9,6 +9,18 @@
+ #endif
+ #ifndef LAB_ACTUATION_APPROVED
+ #define LAB_ACTUATION_APPROVED 0U
++#endif
++/* Two-axis profile-position experiment. Defaults off; both axes must be
++ * independently referenced, enabled, and supervised before any live test.
++ * This is not a safety-rated synchronous motion controller. */
++#ifndef LAB_XZ_COORDINATED_ENABLE
++#define LAB_XZ_COORDINATED_ENABLE 0U
++#endif
++#if (LAB_XZ_COORDINATED_ENABLE != 0U) && (LAB_XZ_COORDINATED_ENABLE != 1U)
++#error "LAB_XZ_COORDINATED_ENABLE must be 0 or 1"
++#endif
++#if (LAB_XZ_COORDINATED_ENABLE == 1U) && ((LAB_ACTUATION_APPROVED != 1U) || !defined(ENABLE_Z_MOTION) || (ENABLE_Z_MOTION != 1U))
++#error "Live XZ requires separately approved actuation and ENABLE_Z_MOTION=1"
+ #endif
+ /* Independent X timed-Halt experiment. Disabled in every existing build.
+  * Requires an independently verified E-stop and newly confirmed X window.
+@@ -94,6 +106,10 @@
+ #if (LAB_Z_PREP_WRITE_ENABLE == 1U) && (LAB_Z_WINDOW_CONFIRMED != 1U)
+ #error "Z preparation writes require a validated current-session Z window"
+ #endif
++#if (LAB_XZ_COORDINATED_ENABLE == 1U) && \
++    ((LAB_X_BENCH_WINDOW_CONFIRMED != 1U) || (LAB_Z_WINDOW_CONFIRMED != 1U))
++#error "Live XZ requires independent confirmed X and Z windows"
++#endif
+ /* Enabling Z in an actuating lab build requires a separately validated window. */
+ #if defined(ENABLE_Z_MOTION) && (ENABLE_Z_MOTION != 0U) && \
+     (LAB_ACTUATION_APPROVED != 0U) && (LAB_Z_WINDOW_CONFIRMED != 1U)
+--- a/Core/Inc/motion_control.h
++++ b/Core/Inc/motion_control.h
+@@ -108,6 +108,25 @@
+     int32_t target_position, uint32_t profile_velocity,
+     uint32_t delay_ms, motion_halt_test_report_t *report);
+ 
++/* Paired profile-position experiment. Diagnostics describe confirmed feedback;
++ * a successful CAN enqueue alone never counts as a completed move or stop.
++ * Always disabled in the ordinary Motion_lab_XZ_bench configuration. */
++typedef struct
++{
++    uint8_t stage;
++    HAL_StatusTypeDef hal_status;
++    int32_t x_start, z_start;
++    int32_t x_target, z_target;
++    int32_t x_position, z_position;
++    int32_t x_velocity, z_velocity;
++    uint8_t x_samples_ok, z_samples_ok;
++    bool x_halt_requested, z_halt_requested;
++    bool x_stop_observed, z_stop_observed;
++} motion_xz_report_t;
++motion_result_t Motion_ProfilePositionXZ(
++    int32_t dx, int32_t dz, uint32_t velocity, uint32_t timeout_ms,
++    motion_xz_report_t *report);
++
+ motion_result_t Motion_ProfilePosition(
+     axis_t *axis,
+     int32_t target_position,
+--- a/Core/Src/motion_control.c
++++ b/Core/Src/motion_control.c
+@@ -689,6 +689,185 @@
+ #endif
+ }
+ 
++/* Bounded dual-axis profile-position attempt. This is a separate opt-in
++ * test path, not a synchronous interpolated trajectory. Each SDO transaction
++ * is blocking; start-of-motion timing is therefore NOT simultaneous.
++ * No motion may be authorized solely by passing the read-only preflight. */
++motion_result_t Motion_ProfilePositionXZ(
++    int32_t dx, int32_t dz, uint32_t velocity, uint32_t timeout_ms,
++    motion_xz_report_t *report)
++{
++    if (report == NULL) return MOTION_RESULT_COMM_ERROR;
++    memset(report, 0, sizeof(*report));
++    report->hal_status = HAL_OK;
++#if (LAB_XZ_COORDINATED_ENABLE != 1U) || (LAB_ACTUATION_APPROVED != 1U) || \
++    !defined(ENABLE_Z_MOTION) || (ENABLE_Z_MOTION != 1U)
++    (void)dx; (void)dz; (void)velocity; (void)timeout_ms;
++    return MOTION_RESULT_COMM_ERROR;
++#else
++    axis_t *axes[2] = { &axis_x, &axis_z };
++    int32_t deltas[2] = { dx, dz };
++    int32_t targets[2] = { 0, 0 };
++    uint32_t modes[2] = { 0U, 0U };
++    uint32_t submodes[2] = { 0U, 0U };
++    bool started = false;
++    motion_result_t result = MOTION_RESULT_COMM_ERROR;
++    if (velocity == 0U || velocity > MOTION_LAB_MAX_VELOCITY ||
++        timeout_ms < 100U || timeout_ms > 10000U ||
++        dx == 0 || dz == 0 ||
++        (int64_t)dx < -(int64_t)MOTION_LAB_MAX_DELTA ||
++        (int64_t)dx > (int64_t)MOTION_LAB_MAX_DELTA ||
++        (int64_t)dz < -(int64_t)MOTION_LAB_MAX_DELTA ||
++        (int64_t)dz > (int64_t)MOTION_LAB_MAX_DELTA)
++        return result;
++    report->stage = 1U;
++    /* Complete BOTH preflights before touching either RPDO. Refuse on
++     * stale stored targets: an unarmed drive may have an old setpoint. */
++    for (unsigned i=0; i<2U; ++i)
++    {
++        axis_t *a=axes[i];
++        uint32_t raw=0U, stored=0U, min=0U, max=0U, vel=0U;
++        uint8_t mode=0U;
++        uint16_t sw=0U;
++        if (!Motion_IsPermitted(a) || !a->bench_reference_validated ||
++            Motion_GetAuthState(a)!=MOTION_AUTH_READY ||
++            a->cia402_state!=CIA402_STATE_OPERATION_ENABLED ||
++            a->nmt_state!=0x05U || a->safety_gate_ok)
++            return result;
++        report->stage=2U+(uint8_t)i;
++        if ((report->hal_status=CANopen_ReadStatusword(a->node_id,&sw,200U))!=HAL_OK ||
++            CIA402_DecodeState(sw)!=CIA402_STATE_OPERATION_ENABLED ||
++            (report->hal_status=CANopen_ReadU8(a->node_id,0x6061U,0U,&mode,200U))!=HAL_OK ||
++            mode!=1U ||
++            (report->hal_status=CANopen_ReadU32(a->node_id,0x3202U,0U,&submodes[i],200U))!=HAL_OK ||
++            submodes[i]!=a->drive_submode_0x3202 ||
++            (report->hal_status=CANopen_ReadU32(a->node_id,0x6064U,0U,&raw,200U))!=HAL_OK ||
++            (report->hal_status=CANopen_ReadU32(a->node_id,0x607AU,0U,&stored,200U))!=HAL_OK ||
++            (report->hal_status=CANopen_ReadU32(a->node_id,0x606CU,0U,&vel,200U))!=HAL_OK ||
++            (report->hal_status=CANopen_ReadU32(a->node_id,0x607DU,1U,&min,200U))!=HAL_OK ||
++            (report->hal_status=CANopen_ReadU32(a->node_id,0x607DU,2U,&max,200U))!=HAL_OK)
++            return result;
++        int32_t pos=(int32_t)raw;
++        int64_t target=(int64_t)pos+(int64_t)deltas[i];
++        int64_t mismatch=(int64_t)pos-(int64_t)(int32_t)stored;
++        int64_t signed_vel=(int64_t)(int32_t)vel;
++        if (target < INT32_MIN || target > INT32_MAX ||
++            mismatch < -2 || mismatch > 2 ||
++            signed_vel < -1 || signed_vel > 1 ||
++            !Motion_BenchWindowContains(a,pos) ||
++            !Motion_BenchWindowContains(a,(int32_t)target))
++            return result;
++        /* Z reports 0/0 on this bench: only a separately verified Z
++         * software window can serve as its movement envelope. */
++        bool drive_off=(i==1U && min==0U && max==0U);
++        if (!drive_off && ((int32_t)min >= (int32_t)max ||
++            pos < (int32_t)min || pos > (int32_t)max ||
++            target < (int32_t)min || target > (int32_t)max))
++            return result;
++        targets[i]=(int32_t)target;
++        modes[i]=mode;
++        if (i==0U) {report->x_start=pos; report->x_target=(int32_t)target;}
++        else {report->z_start=pos; report->z_target=(int32_t)target;}
++    }
++    report->stage=4U;
++    /* The existing CAN TX policy verifies each axis's READY and safety gate.
++     * RPDO targets are staged before either new-setpoint edge. */
++    axes[0]->safety_gate_ok=true;
++    axes[1]->safety_gate_ok=true;
++    report->hal_status=CANopen_SendRPDO2(axes[0]->rpdo2_cob_id,targets[0],velocity);
++    if (report->hal_status!=HAL_OK) goto xz_failed;
++    report->stage=5U;
++    report->hal_status=CANopen_SendRPDO2(axes[1]->rpdo2_cob_id,targets[1],velocity);
++    if (report->hal_status!=HAL_OK) goto xz_failed;
++    report->stage=6U;
++    /* The first setpoint can begin motion before the second CAN transmission.
++     * Mark both as potentially moving before sending either edge. */
++    started=true;
++    report->hal_status=CANopen_SendRPDO1(axes[0]->rpdo1_cob_id,
++        CIA402_CONTROLWORD_NEW_SETPOINT,(int8_t)modes[0],submodes[0]);
++    if (report->hal_status!=HAL_OK) goto xz_failed;
++    report->stage=7U;
++    report->hal_status=CANopen_SendRPDO1(axes[1]->rpdo1_cob_id,
++        CIA402_CONTROLWORD_NEW_SETPOINT,(int8_t)modes[1],submodes[1]);
++    if (report->hal_status!=HAL_OK) goto xz_failed;
++    for (unsigned i=0U;i<2U;++i)
++    {
++        report->stage=(uint8_t)(8U+i);
++        result=Motion_WaitStatuswordBit(axes[i],0x1000U,1U,300U);
++        if (result!=MOTION_RESULT_OK) goto xz_failed;
++    }
++    for (unsigned i=0U;i<2U;++i)
++    {
++        report->stage=(uint8_t)(10U+i);
++        report->hal_status=CANopen_SendRPDO1(axes[i]->rpdo1_cob_id,
++            CIA402_CONTROLWORD_ENABLE_OPERATION,(int8_t)modes[i],submodes[i]);
++        if (report->hal_status!=HAL_OK) goto xz_failed;
++    }
++    for (unsigned i=0U;i<2U;++i)
++    {
++        report->stage=(uint8_t)(12U+i);
++        result=Motion_WaitStatuswordBit(axes[i],0x1000U,0U,300U);
++        if (result!=MOTION_RESULT_OK) goto xz_failed;
++    }
++    /* Poll BOTH until 3 consecutive samples each prove target proximity and
++     * standstill. The result never relies on statusword bit10 alone. */
++    uint32_t began=HAL_GetTick();
++    unsigned good[2]={0U,0U};
++    while ((uint32_t)(HAL_GetTick()-began)<timeout_ms)
++    {
++        for (unsigned i=0U;i<2U;++i)
++        {
++            uint32_t raw=0U, vel=0U;
++            uint16_t sw=0U;
++            report->stage=(uint8_t)(14U+i);
++            if ((report->hal_status=CANopen_ReadStatusword(axes[i]->node_id,&sw,150U))!=HAL_OK ||
++                (report->hal_status=CANopen_ReadU32(axes[i]->node_id,0x6064U,0U,&raw,150U))!=HAL_OK ||
++                (report->hal_status=CANopen_ReadU32(axes[i]->node_id,0x606CU,0U,&vel,150U))!=HAL_OK)
++                goto xz_failed;
++            if (CIA402_DecodeState(sw)!=CIA402_STATE_OPERATION_ENABLED)
++            {result=MOTION_RESULT_DRIVE_FAULT; goto xz_failed;}
++            int32_t pos=(int32_t)raw, velocity_now=(int32_t)vel;
++            if (i==0U) {report->x_position=pos;report->x_velocity=velocity_now;}
++            else {report->z_position=pos;report->z_velocity=velocity_now;}
++            int64_t e=(int64_t)targets[i]-(int64_t)pos;
++            int64_t v=(int64_t)velocity_now;
++            if (e>=-2 && e<=2 && v>=-1 && v<=1) {
++                if (good[i]<3U) ++good[i];
++            } else good[i]=0U;
++            if (i==0U) report->x_samples_ok=(uint8_t)good[i];
++            else report->z_samples_ok=(uint8_t)good[i];
++        }
++        if (good[0]>=3U && good[1]>=3U)
++        {
++            axes[0]->safety_gate_ok=false;
++            axes[1]->safety_gate_ok=false;
++            report->stage=16U;
++            return MOTION_RESULT_OK;
++        }
++        HAL_Delay(20U);
++    }
++    result=MOTION_RESULT_TIMEOUT;
++xz_failed:
++    axes[0]->safety_gate_ok=false;
++    axes[1]->safety_gate_ok=false;
++    if (started)
++    {
++        /* Attempt BOTH stops regardless of the first stop's outcome.
++         * X Halt has independent standstill verification; Z's current Halt
++         * routine only acknowledges transmission. Treat Z as UNVERIFIED. */
++        report->x_halt_requested=true;
++        (void)Motion_HaltAxis(&axis_x);
++        report->x_stop_observed=Motion_GetLastXStopReport().stop_verified;
++        report->z_halt_requested=true;
++        (void)Motion_HaltAxis(&axis_z);
++        report->z_stop_observed=false;
++        Motion_AuthFault(&axis_x);
++        Motion_AuthFault(&axis_z);
++    }
++    return result;
++#endif
++}
++
+ /* Stage values are stable IDs printed by the UART MOVE result.
+  *  1=guard, 2=actual SDO, 3=step guard, 4=bench window,
+  *  5=drive limits SDO, 6=drive limits check, 7=RPDO2 target,
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -1621,7 +1621,7 @@
+             int n = snprintf(msg, sizeof(msg),
+                 "XZ PREFLIGHT | axis=%c reads=%u sw=0x%04X actual=%ld "
+                 "stored=%ld requested=%ld ref=%u window=%u drive_limits=%u "
+-                "limits=[%ld,%ld] ACTUATION=%u NO_WRITE NO_MOTION\r\n",
++                "limits=[%ld,%ld] ACTUATION=%u PRECHECK_ONLY\r\n",
+                 (i == 0U) ? 'X' : 'Z', (unsigned)feedback,
+                 (unsigned)sw, (long)(int32_t)pos, (long)(int32_t)stored,
+                 (long)requested, (unsigned)reference, (unsigned)window,
+@@ -1631,10 +1631,28 @@
+                 (uint16_t)((n < (int)sizeof(msg)) ? n : (int)sizeof(msg)-1),
+                 HAL_MAX_DELAY);
+         }
++#if (LAB_XZ_COORDINATED_ENABLE == 1U)
++        motion_xz_report_t r;
++        motion_result_t outcome = Motion_ProfilePositionXZ((int32_t)dx, (int32_t)dz,
++            MOTION_LAB_MAX_VELOCITY, 5000U, &r);
++        char result_msg[280];
++        int n = snprintf(result_msg, sizeof(result_msg),
++            "XZ EXPERIMENT | result=%d stage=%u HAL=%d X=%ld/%ld Z=%ld/%ld "
++            "samples=%u,%u halt_req=%u,%u stop_verified=%u,%u Z_STOP_UNVERIFIED\r\n",
++            (int)outcome, (unsigned)r.stage, (int)r.hal_status,
++            (long)r.x_position, (long)r.x_target,
++            (long)r.z_position, (long)r.z_target,
++            (unsigned)r.x_samples_ok, (unsigned)r.z_samples_ok,
++            (unsigned)r.x_halt_requested, (unsigned)r.z_halt_requested,
++            (unsigned)r.x_stop_observed, (unsigned)r.z_stop_observed);
++        if (n > 0) HAL_UART_Transmit(&huart3, (uint8_t *)result_msg,
++            (uint16_t)((n < (int)sizeof(result_msg)) ? n : (int)sizeof(result_msg)-1), HAL_MAX_DELAY);
++#else
+         const char *blocked =
+-            "XZ MOVE BLOCKED | coordinated start, dual-axis completion and verified Z stop not implemented; NO_WRITE NO_MOTION\r\n";
++            "XZ MOVE BLOCKED | LAB_XZ_COORDINATED_ENABLE=0; NO_WRITE NO_MOTION\r\n";
+         HAL_UART_Transmit(&huart3, (uint8_t *)blocked,
+                           (uint16_t)strlen(blocked), HAL_MAX_DELAY);
++#endif
+         return;
+     }
+     if (strncmp(cmd, "movesync ", 9) == 0)

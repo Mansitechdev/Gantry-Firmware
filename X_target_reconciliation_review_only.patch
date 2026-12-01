@@ -1,0 +1,162 @@
+--- a/Core/Inc/lab_motion_limits.h
++++ b/Core/Inc/lab_motion_limits.h
+@@ -10,6 +10,13 @@
+ #ifndef LAB_ACTUATION_APPROVED
+ #define LAB_ACTUATION_APPROVED 0U
+ #endif
++/* One-shot, X-only disabled-drive target write. Off unless separately reviewed. */
++#ifndef LAB_X_TARGET_RECONCILE_ENABLE
++#define LAB_X_TARGET_RECONCILE_ENABLE 0U
++#endif
++#if (LAB_X_TARGET_RECONCILE_ENABLE != 0U) && (LAB_ACTUATION_APPROVED != 0U)
++#error "Target reconciliation and actuator enable must not coexist"
++#endif
+ #if (MOTION_LAB_MAX_DELTA <= 0) || (MOTION_LAB_MAX_DELTA > 250)
+ #error "MOTION_LAB_MAX_DELTA must be 1..250"
+ #endif
+--- a/Core/Inc/can_driver.h
++++ b/Core/Inc/can_driver.h
+@@ -30,6 +30,9 @@
+ bool CAN_Driver_PopRxTimestamped(can_driver_rx_frame_t *frame);
+ bool CAN_Driver_PopSDOResponse(can_driver_rx_frame_t *frame);
+ uint32_t CAN_Driver_GetRxDroppedCount(void);
++/* Narrow one-shot permission for a single X 0x607A download; no Z writes. */
++bool CAN_Driver_ArmXTargetWrite(uint32_t expected_raw);
++void CAN_Driver_CancelXTargetWrite(void);
+ 
+ /*
+  * Configure the existing CAN filter and start CAN.
+--- a/Core/Src/can_driver.c
++++ b/Core/Src/can_driver.c
+@@ -1,6 +1,7 @@
+ #include "can_driver.h"
+ #include "axis.h"
+ #include "motion_control.h"
++#include "lab_motion_limits.h"
+ #include <string.h>
+ /*
+  * Temporary isolated bxCAN loopback test.
+@@ -9,6 +10,26 @@
+ #define CAN_LOOPBACK_TEST 0U
+ extern axis_t axis_x;
+ extern axis_t axis_z;
++static bool x_target_write_armed = false;
++static uint32_t x_target_write_expected = 0U;
++bool CAN_Driver_ArmXTargetWrite(uint32_t expected_raw)
++{
++#if (LAB_X_TARGET_RECONCILE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U)
++    if (Motion_GetAuthState(&axis_x) != MOTION_AUTH_DISABLED ||
++        axis_x.safety_gate_ok || axis_x.nmt_state != 0x05U)
++        return false;
++    x_target_write_expected = expected_raw;
++    x_target_write_armed = true;
++    return true;
++#else
++    (void)expected_raw;
++    return false;
++#endif
++}
++void CAN_Driver_CancelXTargetWrite(void)
++{
++    x_target_write_armed = false;
++}
+ static volatile uint32_t rx_head = 0U;
+ static volatile uint32_t rx_tail = 0U;
+ static volatile uint32_t rx_dropped_count = 0U;
+@@ -290,6 +311,24 @@
+         (d[0] == 0x01U || d[0] == 0x02U || d[0] == 0x80U))
+         return true;
+ #elif CAN_TX_LEVEL == CAN_TX_LEVEL_MOTION
++#if (LAB_X_TARGET_RECONCILE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U)
++    /* Consume exactly one expedited 32-bit SDO download to X:0x607A:00.
++     * Does not authorize controlword writes, Z writes, or general SDOs.
++     * The caller must independently verify disabled state and target bounds. */
++    if (x_target_write_armed && h->StdId == 0x601U && h->DLC == 8U &&
++        d[0] == 0x23U && d[1] == 0x7AU && d[2] == 0x60U && d[3] == 0x00U)
++    {
++        uint32_t value = (uint32_t)d[4] | ((uint32_t)d[5] << 8) |
++                         ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
++        if (value == x_target_write_expected &&
++            Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
++            !axis_x.safety_gate_ok && axis_x.nmt_state == 0x05U)
++        {
++            x_target_write_armed = false;
++            return true;
++        }
++    }
++#endif
+ 
+     /* Individual NMT Start: X, and Z only when compiled in.
+      * No broadcast commands are permitted. */
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -1205,6 +1205,69 @@
+ }
+ void Console_HandleCommand(const char *cmd)
+ {
++    if (strcmp(cmd, "x target reconcile") == 0)
++    {
++#if (LAB_X_TARGET_RECONCILE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U)
++        uint16_t sw = 0U;
++        uint8_t mode = 0U;
++        uint32_t controlword = 0U, pos_a = 0U, pos_b = 0U;
++        uint32_t min_raw = 0U, max_raw = 0U, target_raw = 0U;
++        bool safe = !motion_armed &&
++            Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
++            !axis_x.safety_gate_ok && axis_x.nmt_state == 0x05U &&
++            CANopen_ReadStatusword(1U, &sw, 500U) == HAL_OK &&
++            CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
++            (sw & 0x0008U) == 0U &&
++            CANopen_ReadU8(1U, 0x6061U, 0U, &mode, 500U) == HAL_OK &&
++            mode == 3U &&
++            CANopen_ReadU32(1U, 0x6040U, 0U, &controlword, 500U) == HAL_OK &&
++            (controlword & 0x0010U) == 0U &&
++            CANopen_ReadU32(1U, 0x6064U, 0U, &pos_a, 500U) == HAL_OK &&
++            CANopen_ReadU32(1U, 0x607DU, 1U, &min_raw, 500U) == HAL_OK &&
++            CANopen_ReadU32(1U, 0x607DU, 2U, &max_raw, 500U) == HAL_OK;
++        if (safe)
++        {
++            HAL_Delay(50U);
++            safe = CANopen_ReadU32(1U, 0x6064U, 0U, &pos_b, 500U) == HAL_OK;
++        }
++        int64_t drift = (int64_t)(int32_t)pos_b - (int64_t)(int32_t)pos_a;
++        safe = safe && drift >= -1 && drift <= 1 &&
++            (int32_t)min_raw < (int32_t)max_raw &&
++            (int32_t)pos_b >= (int32_t)min_raw &&
++            (int32_t)pos_b <= (int32_t)max_raw;
++        HAL_StatusTypeDef write_result = HAL_ERROR;
++        HAL_StatusTypeDef readback_result = HAL_ERROR;
++        if (safe)
++        {
++            /* Drain stale SDO responses before the one-shot transaction.
++             * The console must remain the sole SDO transaction owner. */
++            can_driver_rx_frame_t discarded;
++            while (CAN_Driver_PopSDOResponse(&discarded)) {}
++            if (CAN_Driver_ArmXTargetWrite(pos_b))
++                write_result = CANopen_SDO_Write32Confirmed(
++                    1U, 0x607AU, 0U, pos_b, 500U);
++            CAN_Driver_CancelXTargetWrite();
++            if (write_result == HAL_OK)
++                readback_result = CANopen_ReadU32(
++                    1U, 0x607AU, 0U, &target_raw, 500U);
++        }
++        bool verified = safe && write_result == HAL_OK &&
++                        readback_result == HAL_OK && target_raw == pos_b;
++        char msg[180];
++        int len = snprintf(msg, sizeof(msg),
++            "X TARGET RECONCILE | checks=%u write=%d readback=%d "
++            "actual=%ld target=%ld verified=%u ACTUATION=0\r\n",
++            (unsigned)safe, (int)write_result, (int)readback_result,
++            (long)(int32_t)pos_b, (long)(int32_t)target_raw,
++            (unsigned)verified);
++        HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)len, HAL_MAX_DELAY);
++#else
++        const char *msg =
++            "X TARGET RECONCILE BLOCKED | compiled off; NO WRITE, NO MOTION\r\n";
++        HAL_UART_Transmit(&huart3, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
++#endif
++        return;
++    }
+     if (strcmp(cmd, "x ref capture") == 0 ||
+         strcmp(cmd, "x ref verify") == 0 ||
+         strcmp(cmd, "x ref status") == 0 ||

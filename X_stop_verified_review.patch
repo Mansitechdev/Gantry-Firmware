@@ -1,0 +1,214 @@
+--- a/Core/Inc/motion_control.h
++++ b/Core/Inc/motion_control.h
+@@ -51,6 +51,27 @@
+     int8_t mode,
+     uint32_t drive_submode,
+     uint32_t timeout_ms);
++/* Read-only standstill sampling and X-only stop result.
++ * stop_verified is true ONLY following an actual Halt and all feedback checks.
++ * feedback_ok alone is never proof of a completed stop. */
++typedef struct
++{
++    bool feedback_ok;
++    bool velocity_near_zero;
++    bool position_stable;
++    bool status_bit10;
++    bool halt_attempted;
++    bool quick_stop_attempted;
++    bool quick_stop_tx_ok;
++    bool stop_verified;
++    uint16_t statusword;
++    int32_t velocity;
++    int32_t position_first;
++    int32_t position_second;
++} motion_x_stop_report_t;
++bool Motion_XReadStopFeedback(motion_x_stop_report_t *report);
++motion_x_stop_report_t Motion_GetLastXStopReport(void);
++
+ motion_result_t Motion_HaltAxis(
+     axis_t *axis);
+ 
+--- a/Core/Src/motion_control.c
++++ b/Core/Src/motion_control.c
+@@ -389,15 +389,126 @@
+     axis->safety_gate_ok = false;
+     return MOTION_RESULT_OK;
+ }
++/* X-only stop verification. This is not a safety-rated stopping function.
++ * The physical emergency stop remains the independent protective measure.
++ * A CAN enqueue result is NOT proof the drive received or acted on a command.
++ */
++static motion_x_stop_report_t x_last_stop_report;
++
++motion_x_stop_report_t Motion_GetLastXStopReport(void)
++{
++    return x_last_stop_report;
++}
++
++bool Motion_XReadStopFeedback(motion_x_stop_report_t *report)
++{
++    uint32_t p1 = 0U, p2 = 0U, velocity = 0U;
++    uint16_t status = 0U;
++    if (report == NULL)
++        return false;
++    memset(report, 0, sizeof(*report));
++    /* Read-only diagnostic; bit 10 alone does not prove standstill. */
++    if (CANopen_ReadStatusword(axis_x.node_id, &status, 100U) != HAL_OK ||
++        CANopen_ReadU32(axis_x.node_id, 0x606CU, 0U, &velocity, 100U) != HAL_OK ||
++        CANopen_ReadU32(axis_x.node_id, 0x6064U, 0U, &p1, 100U) != HAL_OK)
++        return false;
++    HAL_Delay(100U);
++    if (CANopen_ReadU32(axis_x.node_id, 0x6064U, 0U, &p2, 100U) != HAL_OK)
++        return false;
++    report->feedback_ok = true;
++    report->statusword = status;
++    report->velocity = (int32_t)velocity;
++    report->position_first = (int32_t)p1;
++    report->position_second = (int32_t)p2;
++    /* Do signed comparisons without overflow (including INT32_MIN). */
++    const int64_t v = (int64_t)report->velocity;
++    const int64_t delta = (int64_t)report->position_second -
++                          (int64_t)report->position_first;
++    report->velocity_near_zero = (v >= -1 && v <= 1);
++    report->position_stable = (delta >= -1 && delta <= 1);
++    report->status_bit10 = (status & 0x0400U) != 0U;
++    return true;
++}
++
++/* One bounded, blocking verified Halt for X. Not callable as an interrupt:
++ * while a synchronous movement routine blocks, the console cannot interrupt it.
++ * If verification fails, request Quick Stop and latch an authorization fault.
++ * A Quick Stop request is not a verified stop or an emergency stop.
++ */
++static motion_result_t Motion_HaltXVerified(void)
++{
++    uint8_t actual_mode = 0U;
++    uint32_t submode = 0U;
++    uint16_t sw = 0U;
++    motion_x_stop_report_t sample;
++    memset(&x_last_stop_report, 0, sizeof(x_last_stop_report));
++    axis_x.safety_gate_ok = false;
++#if defined(MOTION_LAB_BUILD) && (MOTION_LAB_BUILD == 1)
++    /* This lab build must not transmit a stop RPDO as part of a dry run.
++     * The read-only feedback command is available independently. */
++    if (LAB_ACTUATION_APPROVED == 0U)
++        return MOTION_RESULT_COMM_ERROR;
++#endif
++    /* Obtain mode and submode for both Halt and fallback Quick Stop.
++     * Mode 3 is intentionally rejected: this is a Profile Position stop. */
++    if (CANopen_ReadU8(axis_x.node_id, 0x6061U, 0U,
++                       &actual_mode, 100U) != HAL_OK ||
++        actual_mode != 1U ||
++        CANopen_ReadU32(axis_x.node_id, 0x3202U, 0U,
++                        &submode, 100U) != HAL_OK ||
++        CANopen_ReadStatusword(axis_x.node_id, &sw, 100U) != HAL_OK ||
++        CIA402_DecodeState(sw) != CIA402_STATE_OPERATION_ENABLED)
++    {
++        Motion_AuthFault(&axis_x);
++        return MOTION_RESULT_COMM_ERROR;
++    }
++    axis_x.drive_submode_0x3202 = submode;
++    x_last_stop_report.halt_attempted = true;
++    if (CANopen_SendRPDO1(axis_x.rpdo1_cob_id,
++                           CIA402_CONTROLWORD_HALT, 1, submode) != HAL_OK)
++        goto stop_unconfirmed;
++
++    const uint32_t start = HAL_GetTick();
++    while ((uint32_t)(HAL_GetTick() - start) < 1500U)
++    {
++        if (Motion_XReadStopFeedback(&sample) &&
++            sample.velocity_near_zero && sample.position_stable &&
++            sample.status_bit10 &&
++            CIA402_DecodeState(sample.statusword) == CIA402_STATE_OPERATION_ENABLED)
++        {
++            x_last_stop_report = sample;
++            x_last_stop_report.halt_attempted = true;
++            x_last_stop_report.stop_verified = true;
++            return MOTION_RESULT_OK;
++        }
++        /* Report the last sample even when it did not prove standstill. */
++        if (sample.feedback_ok)
++        {
++            x_last_stop_report = sample;
++            x_last_stop_report.halt_attempted = true;
++        }
++    }
++
++stop_unconfirmed:
++    /* Fallback request. Do not claim that a transmitted Quick Stop actually
++     * stopped the motor. Physical E-stop is required for unsafe motion. */
++    x_last_stop_report.quick_stop_attempted = true;
++    x_last_stop_report.quick_stop_tx_ok =
++        (CANopen_SendRPDO1(axis_x.rpdo1_cob_id, 0x0002U, 1, submode) == HAL_OK);
++    Motion_AuthFault(&axis_x);
++    return MOTION_RESULT_TIMEOUT;
++}
++
+ motion_result_t Motion_HaltAxis(axis_t *axis)
+ {
+     uint8_t actual_mode = 0U;
+     uint32_t actual_submode = 0U;
+     if (!Motion_IsKnownAxis(axis))
+         return MOTION_RESULT_COMM_ERROR;
+-    /* A stop request must not depend on the movement safety gate.
+-     * Read the drive's current mode/submode before constructing the RPDO1.
+-     * This is not an emergency stop; use the physical E-stop for emergencies. */
++    if (axis == &axis_x)
++        return Motion_HaltXVerified();
++    /* Preserve the existing Z stop request, but never use this path for
++     * X stop verification. Z movement is disabled in the bench build. */
+     if (CANopen_ReadU8(axis->node_id, 0x6061U, 0x00U,
+                        &actual_mode, 100U) != HAL_OK ||
+         actual_mode != 1U ||
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -1877,6 +1877,26 @@
+         Console_PrintScaling(axis_z.node_id);
+         return;
+     }
++    else if (strcmp(cmd, "x stop feedback") == 0)
++    {
++        /* READ ONLY. Does not send Halt, Quick Stop, or an enable command. */
++        motion_x_stop_report_t sample;
++        bool ok = Motion_XReadStopFeedback(&sample);
++        char msg[230];
++        int len = snprintf(msg, sizeof(msg),
++            "X STOP FEEDBACK | reads=%u sw=%04X vel=%ld pos1=%ld "
++            "pos2=%ld vel_zero=%u stable=%u bit10=%u "
++            "STOP_VERIFIED=0 NO_WRITE NO_MOTION\r\n",
++            (unsigned)ok, (unsigned)sample.statusword,
++            (long)sample.velocity, (long)sample.position_first,
++            (long)sample.position_second,
++            (unsigned)sample.velocity_near_zero,
++            (unsigned)sample.position_stable,
++            (unsigned)sample.status_bit10);
++        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
++                          (uint16_t)len, HAL_MAX_DELAY);
++        return;
++    }
+     else if (strcmp(cmd, "halt x") == 0 ||
+              strcmp(cmd, "halt z") == 0)
+     {
+@@ -1901,7 +1921,21 @@
+             len,
+             HAL_MAX_DELAY
+         );
+-
++        if (axis == &axis_x)
++        {
++            motion_x_stop_report_t stop = Motion_GetLastXStopReport();
++            char detail[180];
++            int n = snprintf(detail, sizeof(detail),
++                "X STOP RESULT | halt=%u quick_stop=%u quick_tx=%u "
++                "verified=%u feedback=%u NO_ESTOP_CLAIM\r\n",
++                (unsigned)stop.halt_attempted,
++                (unsigned)stop.quick_stop_attempted,
++                (unsigned)stop.quick_stop_tx_ok,
++                (unsigned)stop.stop_verified,
++                (unsigned)stop.feedback_ok);
++            HAL_UART_Transmit(&huart3, (uint8_t *)detail,
++                              (uint16_t)n, HAL_MAX_DELAY);
++        }
+         return;
+     }
+ 	if (strcmp(cmd, "sync start20") == 0)

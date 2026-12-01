@@ -1,0 +1,373 @@
+--- a/Core/Inc/motion_control.h
++++ b/Core/Inc/motion_control.h
+@@ -75,6 +75,17 @@
+ motion_result_t Motion_HaltAxis(
+     axis_t *axis);
+ 
++/* Diagnostics for the last Profile Position call. This is not motion authorization. */
++typedef struct
++{
++    uint8_t stage;          /* See numbered stages in motion_control.c. */
++    HAL_StatusTypeDef hal_status; /* Last CAN/SDO operation; HAL_OK=0. */
++    int32_t position_error; /* target - actual, drive units. */
++    int32_t velocity;       /* Signed 0x606C, drive units. */
++    uint8_t samples_ok;     /* Number of successful completion samples (0..3). */
++} motion_profile_diagnostic_t;
++motion_profile_diagnostic_t Motion_GetLastProfileDiagnostic(void);
++
+ motion_result_t Motion_ProfilePosition(
+     axis_t *axis,
+     int32_t target_position,
+--- a/Core/Src/motion_control.c
++++ b/Core/Src/motion_control.c
+@@ -550,181 +550,197 @@
+     axis->safety_gate_ok = false;
+     return MOTION_RESULT_OK;
+ }
++/* Stage values are stable IDs printed by the UART MOVE result.
++ *  1=guard, 2=actual SDO, 3=step guard, 4=bench window,
++ *  5=drive limits SDO, 6=drive limits check, 7=RPDO2 target,
++ *  8=RPDO1 setpoint, 9=ack high, 10=RPDO1 clear,
++ * 11=ack low, 12=target-reached low, 13=target-reached high,
++ * 14=completion position SDO, 15=completion velocity SDO,
++ * 16=completion tolerance, 17=completed.
++ */
++static motion_profile_diagnostic_t last_profile_diag;
++
++motion_profile_diagnostic_t Motion_GetLastProfileDiagnostic(void)
++{
++    return last_profile_diag;
++}
++
+ motion_result_t Motion_ProfilePosition(
+     axis_t *axis,
+     int32_t target_position,
+     uint32_t profile_velocity,
+     uint32_t timeout_ms)
+ {
+-	motion_result_t result;
+-
+-	if (axis == NULL)
+-	    return MOTION_RESULT_COMM_ERROR;
++    motion_result_t result = MOTION_RESULT_COMM_ERROR;
++    HAL_StatusTypeDef tx_or_sdo;
++    uint32_t raw_min = 0U, raw_max = 0U;
++    int32_t min_position, max_position;
++    uint32_t raw_position = 0U, raw_velocity = 0U;
++
++    memset(&last_profile_diag, 0, sizeof(last_profile_diag));
++    last_profile_diag.stage = 1U;
++    last_profile_diag.hal_status = HAL_OK;
+ 
+-    /* Defence in depth: legacy callers cannot bypass the lab lock. */
++    /* Pre-transmission checks intentionally return without calling Halt. */
++    if (axis == NULL)
++        return MOTION_RESULT_COMM_ERROR;
+ #if defined(MOTION_LAB_BUILD) && (MOTION_LAB_BUILD == 1)
+     if (LAB_ACTUATION_APPROVED == 0U)
+         return MOTION_RESULT_COMM_ERROR;
+ #endif
+-	/* Block motion unless globally permitted. */
+-	if (!Motion_IsPermitted(axis))
+-	    return MOTION_RESULT_COMM_ERROR;
+-
+-	if (!axis->safety_gate_ok)
+-	    return MOTION_RESULT_COMM_ERROR;
++    if (!Motion_IsPermitted(axis) || !axis->safety_gate_ok)
++        return MOTION_RESULT_COMM_ERROR;
+ #if defined(MOTION_LAB_BUILD) && (MOTION_LAB_BUILD == 1)
+-    /* Protect all callers, not just the console, against high velocity
+-     * and excessive target steps in lab firmware. */
+-    if ((profile_velocity == 0U) ||
+-        (profile_velocity > MOTION_LAB_MAX_VELOCITY))
++    if (profile_velocity == 0U || profile_velocity > MOTION_LAB_MAX_VELOCITY)
+         return MOTION_RESULT_COMM_ERROR;
+-    uint32_t current_raw = 0U;
+-    if (CANopen_ReadU32(axis->node_id, 0x6064U, 0x00U,
+-                        &current_raw, 500U) != HAL_OK)
++
++    last_profile_diag.stage = 2U;
++    tx_or_sdo = CANopen_ReadU32(axis->node_id, 0x6064U, 0x00U,
++                                &raw_position, 500U);
++    last_profile_diag.hal_status = tx_or_sdo;
++    if (tx_or_sdo != HAL_OK)
+     {
+         axis->safety_gate_ok = false;
+         return MOTION_RESULT_COMM_ERROR;
+     }
+-    int64_t step = (int64_t)target_position - (int64_t)(int32_t)current_raw;
+-    if ((step == 0) ||
+-        (step < -(int64_t)MOTION_LAB_MAX_DELTA) ||
+-        (step > (int64_t)MOTION_LAB_MAX_DELTA))
++    last_profile_diag.stage = 3U;
++    int64_t step = (int64_t)target_position - (int64_t)(int32_t)raw_position;
++    if (step == 0 || step < -(int64_t)MOTION_LAB_MAX_DELTA ||
++        step > (int64_t)MOTION_LAB_MAX_DELTA)
+     {
+         axis->safety_gate_ok = false;
+         return MOTION_RESULT_COMM_ERROR;
+     }
+ #endif
+-
+-    /* Last-resort software envelope for X, independent of the console and
+-     * of the drive's wider 0x607D range. */
++    last_profile_diag.stage = 4U;
+     if (axis == &axis_x && !Motion_XBenchWindowContains(target_position))
+     {
+         axis->safety_gate_ok = false;
+         return MOTION_RESULT_COMM_ERROR;
+     }
+-	/* Verify drive position limits before commanding movement. */
+-	uint32_t raw_min = 0U;
+-	uint32_t raw_max = 0U;
+-
+-	if (CANopen_ReadU32(axis->node_id, 0x607D, 0x01,
+-	                    &raw_min, 500U) != HAL_OK ||
+-	    CANopen_ReadU32(axis->node_id, 0x607D, 0x02,
+-	                    &raw_max, 500U) != HAL_OK)
+-	{
+-	    axis->safety_gate_ok = false;
+-	    return MOTION_RESULT_COMM_ERROR;
+-	}
+-
+-	int32_t min_position = (int32_t)raw_min;
+-	int32_t max_position = (int32_t)raw_max;
+-
+-	if (min_position >= max_position ||
+-	    target_position < min_position ||
+-	    target_position > max_position)
+-	{
+-	    axis->safety_gate_ok = false;
+-	    return MOTION_RESULT_COMM_ERROR;
+-	}
+-
+-    /*
+-     * Send target position and profile velocity.
+-     */
+-    if (CANopen_SendRPDO2(
+-            axis->rpdo2_cob_id,
+-            target_position,
+-            profile_velocity) != HAL_OK)
++    last_profile_diag.stage = 5U;
++    tx_or_sdo = CANopen_ReadU32(axis->node_id, 0x607DU, 0x01U,
++                                &raw_min, 500U);
++    last_profile_diag.hal_status = tx_or_sdo;
++    if (tx_or_sdo != HAL_OK)
+     {
+         axis->safety_gate_ok = false;
+         return MOTION_RESULT_COMM_ERROR;
+     }
+-    /*
+-     * Raise new-setpoint bit.
+-     */
+-    if (CANopen_SendRPDO1(
+-            axis->rpdo1_cob_id,
+-            CIA402_CONTROLWORD_NEW_SETPOINT,
+-            axis->current_mode,
+-            axis->drive_submode_0x3202) != HAL_OK)
++    tx_or_sdo = CANopen_ReadU32(axis->node_id, 0x607DU, 0x02U,
++                                &raw_max, 500U);
++    last_profile_diag.hal_status = tx_or_sdo;
++    if (tx_or_sdo != HAL_OK)
+     {
+-        result = MOTION_RESULT_COMM_ERROR;
+-        goto motion_failed;
++        axis->safety_gate_ok = false;
++        return MOTION_RESULT_COMM_ERROR;
++    }
++    last_profile_diag.stage = 6U;
++    min_position = (int32_t)raw_min;
++    max_position = (int32_t)raw_max;
++    if (min_position >= max_position || target_position < min_position ||
++        target_position > max_position)
++    {
++        axis->safety_gate_ok = false;
++        return MOTION_RESULT_COMM_ERROR;
+     }
+-    /*
+-     * Wait for setpoint acknowledge = 1.
+-     */
+-    result = Motion_WaitStatuswordBit(
+-        axis,
+-        CIA402_STATUSWORD_SETPOINT_ACK,
+-        1,
+-        timeout_ms);
++
++    last_profile_diag.stage = 7U;
++    tx_or_sdo = CANopen_SendRPDO2(axis->rpdo2_cob_id, target_position,
++                                    profile_velocity);
++    last_profile_diag.hal_status = tx_or_sdo;
++    if (tx_or_sdo != HAL_OK)
++    {
++        axis->safety_gate_ok = false;
++        return MOTION_RESULT_COMM_ERROR;
++    }
++    last_profile_diag.stage = 8U;
++    tx_or_sdo = CANopen_SendRPDO1(axis->rpdo1_cob_id,
++                                  CIA402_CONTROLWORD_NEW_SETPOINT,
++                                  axis->current_mode,
++                                  axis->drive_submode_0x3202);
++    last_profile_diag.hal_status = tx_or_sdo;
++    if (tx_or_sdo != HAL_OK)
++        goto motion_failed;
++
++    last_profile_diag.stage = 9U;
++    result = Motion_WaitStatuswordBit(axis, CIA402_STATUSWORD_SETPOINT_ACK,
++                                       1U, timeout_ms);
+     if (result != MOTION_RESULT_OK)
+         goto motion_failed;
+-    /*
+-     * Clear new-setpoint bit.
+-     */
+-    if (CANopen_SendRPDO1(
+-            axis->rpdo1_cob_id,
+-            CIA402_CONTROLWORD_ENABLE_OPERATION,
+-            axis->current_mode,
+-            axis->drive_submode_0x3202) != HAL_OK)
++
++    last_profile_diag.stage = 10U;
++    tx_or_sdo = CANopen_SendRPDO1(axis->rpdo1_cob_id,
++                                  CIA402_CONTROLWORD_ENABLE_OPERATION,
++                                  axis->current_mode,
++                                  axis->drive_submode_0x3202);
++    last_profile_diag.hal_status = tx_or_sdo;
++    if (tx_or_sdo != HAL_OK)
+     {
+         result = MOTION_RESULT_COMM_ERROR;
+         goto motion_failed;
+     }
+ 
+-
+-    /*
+-     * Wait for setpoint acknowledge = 0.
+-     */
+-    result = Motion_WaitStatuswordBit(
+-        axis,
+-        CIA402_STATUSWORD_SETPOINT_ACK,
+-        0,
+-        timeout_ms);
+-
++    last_profile_diag.stage = 11U;
++    result = Motion_WaitStatuswordBit(axis, CIA402_STATUSWORD_SETPOINT_ACK,
++                                       0U, timeout_ms);
+     if (result != MOTION_RESULT_OK)
+         goto motion_failed;
+-    /*
+-     * Confirm that the previous target-reached indication has cleared.
+-     */
+-    result = Motion_WaitStatuswordBit(
+-        axis,
+-        CIA402_STATUSWORD_TARGET_REACHED,
+-        0U,
+-        timeout_ms);
+-
++    last_profile_diag.stage = 12U;
++    result = Motion_WaitStatuswordBit(axis, CIA402_STATUSWORD_TARGET_REACHED,
++                                       0U, timeout_ms);
+     if (result != MOTION_RESULT_OK)
+         goto motion_failed;
+-
+-    /*
+-     * Wait until target reached.
+-     */
+-    result = Motion_WaitStatuswordBit(
+-        axis,
+-        CIA402_STATUSWORD_TARGET_REACHED,
+-        1,
+-        timeout_ms);
+-
++    last_profile_diag.stage = 13U;
++    result = Motion_WaitStatuswordBit(axis, CIA402_STATUSWORD_TARGET_REACHED,
++                                       1U, timeout_ms);
+     if (result != MOTION_RESULT_OK)
+         goto motion_failed;
+ 
+-    /* Statusword Target Reached alone is not proof of actual position. */
+-    uint32_t final_raw = 0U;
+-    if (CANopen_ReadU32(axis->node_id, 0x6064U, 0x00U,
+-                        &final_raw, 500U) != HAL_OK ||
+-        !Motion_PositionWithinTolerance((int32_t)final_raw,
+-                                         target_position))
+-    {
+-        result = MOTION_RESULT_COMM_ERROR;
+-        goto motion_failed;
++    /* Bit 10 alone does not prove actual standstill at the target.
++     * Samples are sequential SDO reads, 20 ms between sets. */
++    for (uint8_t sample = 0U; sample < 3U; ++sample)
++    {
++        last_profile_diag.stage = 14U;
++        tx_or_sdo = CANopen_ReadU32(axis->node_id, 0x6064U, 0x00U,
++                                    &raw_position, 500U);
++        last_profile_diag.hal_status = tx_or_sdo;
++        if (tx_or_sdo != HAL_OK)
++        {
++            result = MOTION_RESULT_COMM_ERROR;
++            goto motion_failed;
++        }
++        last_profile_diag.position_error =
++            (int32_t)((int64_t)target_position - (int64_t)(int32_t)raw_position);
++
++        last_profile_diag.stage = 15U;
++        tx_or_sdo = CANopen_ReadU32(axis->node_id, 0x606CU, 0x00U,
++                                    &raw_velocity, 500U);
++        last_profile_diag.hal_status = tx_or_sdo;
++        if (tx_or_sdo != HAL_OK)
++        {
++            result = MOTION_RESULT_COMM_ERROR;
++            goto motion_failed;
++        }
++        last_profile_diag.velocity = (int32_t)raw_velocity;
++
++        last_profile_diag.stage = 16U;
++        int64_t err = (int64_t)target_position - (int64_t)(int32_t)raw_position;
++        int64_t vel = (int64_t)(int32_t)raw_velocity;
++        if (err < -2 || err > 2 || vel < -1 || vel > 1)
++        {
++            result = MOTION_RESULT_COMM_ERROR;
++            goto motion_failed;
++        }
++        last_profile_diag.samples_ok++;
++        if (sample < 2U)
++            HAL_Delay(20U);
+     }
+-
++    last_profile_diag.stage = 17U;
+     return MOTION_RESULT_OK;
+ 
+ motion_failed:
+-    /* Best-effort CAN Halt. This does NOT establish a verified stop.
+-     * If CAN/SDO fails, even the Halt frame may not be sent.
+-     * Physical E-stop remains the independent emergency measure. */
++    /* Keep failure-stage diagnostics intact across the existing stop attempt. */
+     (void)Motion_HaltAxis(axis);
+     axis->safety_gate_ok = false;
+     Motion_AuthFault(axis);
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -1832,7 +1832,7 @@
+         uint32_t position_raw = 0U;
+         int32_t current_position = 0;
+         int32_t target_position = 0;
+-        char msg[192];
++        char msg[240];
+         motion_result_t result;
+ 
+         if ((endptr == cmd + 7) || (*endptr != '\0') ||
+@@ -1884,11 +1884,15 @@
+         axis->safety_gate_ok = false;
+         if (result != MOTION_RESULT_OK)
+             Motion_AuthFault(axis);
++        motion_profile_diagnostic_t diag = Motion_GetLastProfileDiagnostic();
+         int len = snprintf(msg, sizeof(msg),
+-            "MOVE X/Z | node=%u start=%ld delta=%ld target=%ld vel=%u result=%d\r\n",
++            "MOVE X/Z | node=%u start=%ld delta=%ld target=%ld vel=%u result=%d stage=%u hal=%d err=%ld actual_vel=%ld samples=%u\r\n",
+             (unsigned int)axis->node_id, (long)current_position,
+             parsed_delta, (long)target_position,
+-            (unsigned int)MOTION_LAB_MAX_VELOCITY, (int)result);
++            (unsigned int)MOTION_LAB_MAX_VELOCITY, (int)result,
++            (unsigned int)diag.stage, (int)diag.hal_status,
++            (long)diag.position_error, (long)diag.velocity,
++            (unsigned int)diag.samples_ok);
+         HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)len, HAL_MAX_DELAY);
+         return;
+     }

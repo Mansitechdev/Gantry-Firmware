@@ -1,0 +1,462 @@
+--- a/Core/Inc/lab_motion_limits.h
++++ b/Core/Inc/lab_motion_limits.h
+@@ -37,6 +37,27 @@
+     (LAB_X_BENCH_MIN >= LAB_X_BENCH_MAX)
+ #error "Invalid manual X bench window"
+ #endif
++/* Independent Z envelope. No position reference or safe travel assumption by default. */
++#ifndef LAB_Z_WINDOW_CONFIRMED
++#define LAB_Z_WINDOW_CONFIRMED 0U
++#endif
++#ifndef LAB_Z_BENCH_MIN
++#define LAB_Z_BENCH_MIN 0
++#endif
++#ifndef LAB_Z_BENCH_MAX
++#define LAB_Z_BENCH_MAX 0
++#endif
++#if (LAB_Z_WINDOW_CONFIRMED != 0U) && (LAB_Z_WINDOW_CONFIRMED != 1U)
++#error "LAB_Z_WINDOW_CONFIRMED must be 0 or 1"
++#endif
++#if (LAB_Z_WINDOW_CONFIRMED == 1U) && (LAB_Z_BENCH_MIN >= LAB_Z_BENCH_MAX)
++#error "Invalid Z bench window"
++#endif
++/* Enabling Z in an actuating lab build requires a separately validated window. */
++#if defined(ENABLE_Z_MOTION) && (ENABLE_Z_MOTION != 0U) && \
++    (LAB_ACTUATION_APPROVED != 0U) && (LAB_Z_WINDOW_CONFIRMED != 1U)
++#error "Cannot actuate Z without a validated Z window"
++#endif
+ #if (LAB_ACTUATION_APPROVED != 0U) && \
+     (LAB_X_BENCH_WINDOW_CONFIRMED != 1U)
+ #error "Do not compile actuating firmware without a verified current-session X bench window"
+--- a/Core/Inc/motion_control.h
++++ b/Core/Inc/motion_control.h
+@@ -16,6 +16,8 @@
+     MOTION_AUTH_FAULT
+ } motion_auth_state_t;
+ bool Motion_XBenchWindowContains(int32_t position);
++bool Motion_ZBenchWindowContains(int32_t position);
++bool Motion_BenchWindowContains(const axis_t *axis, int32_t position);
+ motion_auth_state_t Motion_GetAuthState(const axis_t *axis);
+ bool Motion_IsEnableSequenceActive(const axis_t *axis);
+ bool Motion_AuthBeginInitialization(axis_t *axis);
+--- a/Core/Src/motion_control.c
++++ b/Core/Src/motion_control.c
+@@ -20,6 +20,24 @@
+     (void)position;
+     return false;
+ #endif
++}
++
++/* Z has a separate, fail-closed window; never reuse X limits. */
++bool Motion_ZBenchWindowContains(int32_t position)
++{
++#if (LAB_Z_WINDOW_CONFIRMED == 1U)
++    return position >= LAB_Z_BENCH_MIN && position <= LAB_Z_BENCH_MAX;
++#else
++    (void)position;
++    return false;
++#endif
++}
++
++bool Motion_BenchWindowContains(const axis_t *axis, int32_t position)
++{
++    if (axis == &axis_x) return Motion_XBenchWindowContains(position);
++    if (axis == &axis_z) return Motion_ZBenchWindowContains(position);
++    return false;
+ }
+ 
+ static motion_auth_state_t x_auth_state = MOTION_AUTH_DISABLED;
+@@ -276,13 +294,13 @@
+     /* This function can be called outside the console: enforce the bench
+      * envelope and target coincidence here as well. Do not change drive
+      * mode or send Shutdown until these reads pass. */
+-    if (axis == &axis_x)
++    if (axis == &axis_x || axis == &axis_z)
+     {
+         uint32_t current_raw = 0U, target_raw = 0U;
+-        if (CANopen_ReadU32(1U, 0x6064U, 0U, &current_raw, 500U) != HAL_OK ||
+-            CANopen_ReadU32(1U, 0x607AU, 0U, &target_raw, 500U) != HAL_OK ||
+-            !Motion_XBenchWindowContains((int32_t)current_raw) ||
+-            !Motion_XBenchWindowContains((int32_t)target_raw) ||
++        if (CANopen_ReadU32(axis->node_id, 0x6064U, 0U, &current_raw, 500U) != HAL_OK ||
++            CANopen_ReadU32(axis->node_id, 0x607AU, 0U, &target_raw, 500U) != HAL_OK ||
++            !Motion_BenchWindowContains(axis, (int32_t)current_raw) ||
++            !Motion_BenchWindowContains(axis, (int32_t)target_raw) ||
+             ((int64_t)(int32_t)target_raw - (int64_t)(int32_t)current_raw) > 1 ||
+             ((int64_t)(int32_t)target_raw - (int64_t)(int32_t)current_raw) < -1)
+             return MOTION_RESULT_COMM_ERROR;
+@@ -613,7 +631,9 @@
+     }
+ #endif
+     last_profile_diag.stage = 4U;
+-    if (axis == &axis_x && !Motion_XBenchWindowContains(target_position))
++    if ((axis == &axis_x || axis == &axis_z) &&
++        (!Motion_BenchWindowContains(axis, (int32_t)raw_position) ||
++         !Motion_BenchWindowContains(axis, target_position)))
+     {
+         axis->safety_gate_ok = false;
+         return MOTION_RESULT_COMM_ERROR;
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -1041,87 +1041,70 @@
+ 
+     return true;
+ }
+-/* X reference OBSERVATION only. Not a homing or movement authorization.
+- * A physical datum must be established and independently checked before
+- * a future, separate homing procedure may set axis_x.homed.
+- * RAM-only: cleared on MCU reset or observed X CANopen BOOT-UP. */
+-static bool x_ref_observation_valid = false;
+-static int32_t x_ref_observed_position = 0;
+-
+-static void Console_XRefObservation(const char *cmd)
++/* Per-axis RAM-only observations. Invalidated by drive BOOT-UP. */
++static bool ref_observation_valid[2] = {false, false};
++static int32_t ref_observed_position[2] = {0, 0};
++#define x_ref_observation_valid ref_observation_valid[0]
++#define x_ref_observed_position ref_observed_position[0]
++
++static void Console_AxisRefObservation(const char *cmd, axis_t *axis)
+ {
+-    char msg[180];
+-    int len = 0;
+-    if (strcmp(cmd, "x ref clear") == 0)
+-    {
+-        x_ref_observation_valid = false;
+-        axis_x.homed = false;
+-        axis_x.bench_reference_validated = false;
+-        len = snprintf(msg, sizeof(msg),
+-            "X REF | observation cleared; HOMED=0; NO MOTION\r\n");
+-    }
+-    else if (strcmp(cmd, "x ref status") == 0)
+-    {
+-        len = snprintf(msg, sizeof(msg),
+-            "X REF | captured=%u position=%ld homed=%u validated=%u "
+-            "(OBSERVATION ONLY; NO MOTION)\r\n",
+-            (unsigned)x_ref_observation_valid,
+-            (long)x_ref_observed_position,
+-            (unsigned)axis_x.homed,
+-            (unsigned)axis_x.bench_reference_validated);
+-    }
+-    else
+-    {
+-        uint16_t statusword = 0U;
+-        uint32_t first = 0U, second = 0U;
+-        /* A stationary, disabled drive is required even for recording. */
+-        bool allowed =
+-            axis_x.nmt_state == 0x05U &&
+-            Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
+-            CANopen_ReadStatusword(axis_x.node_id, &statusword, 500U) == HAL_OK &&
+-            CIA402_DecodeState(statusword) == CIA402_STATE_SWITCH_ON_DISABLED &&
+-            CANopen_ReadU32(axis_x.node_id, 0x6064U, 0x00U, &first, 500U) == HAL_OK;
+-        if (allowed)
+-        {
++    const unsigned idx = (axis == &axis_x) ? 0U : 1U;
++    const char label = (idx == 0U) ? 'X' : 'Z';
++    const bool clear = strstr(cmd, "ref clear") != NULL;
++    const bool status = strstr(cmd, "ref status") != NULL;
++    const bool capture = strstr(cmd, "ref capture") != NULL;
++    char msg[200];
++    uint32_t first = 0U, second = 0U;
++    uint16_t sw = 0U;
++    bool allowed = false;
++    if (clear) {
++        ref_observation_valid[idx] = false;
++        axis->homed = false;
++        axis->bench_reference_validated = false;
++        snprintf(msg, sizeof(msg), "%c REF | cleared HOMED=0 NO_MOTION\r\n", label);
++    } else if (status) {
++        snprintf(msg, sizeof(msg),
++                 "%c REF | captured=%u position=%ld homed=%u validated=%u NO_MOTION\r\n",
++                 label, (unsigned)ref_observation_valid[idx],
++                 (long)ref_observed_position[idx],
++                 (unsigned)axis->homed, (unsigned)axis->bench_reference_validated);
++    } else {
++        allowed = axis->nmt_state == 0x05U &&
++                  Motion_GetAuthState(axis) == MOTION_AUTH_DISABLED &&
++                  !axis->safety_gate_ok &&
++                  CANopen_ReadStatusword(axis->node_id, &sw, 500U) == HAL_OK &&
++                  CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
++                  CANopen_ReadU32(axis->node_id, 0x6064U, 0U, &first, 500U) == HAL_OK;
++        if (allowed) {
+             HAL_Delay(50U);
+-            allowed = CANopen_ReadU32(axis_x.node_id, 0x6064U, 0x00U,
+-                                      &second, 500U) == HAL_OK;
+-        }
+-        int64_t drift = (int64_t)(int32_t)second - (int64_t)(int32_t)first;
++            allowed = CANopen_ReadU32(axis->node_id, 0x6064U, 0U,
++                                     &second, 500U) == HAL_OK;
++        }
++        const int64_t drift = (int64_t)(int32_t)second - (int64_t)(int32_t)first;
+         allowed = allowed && drift >= -1 && drift <= 1;
+-        if (strcmp(cmd, "x ref capture") == 0)
+-        {
+-            /* A captured reading is NOT automatically a valid home. */
+-            x_ref_observation_valid = allowed;
+-            axis_x.homed = false;
+-            axis_x.bench_reference_validated = false;
+-            if (allowed)
+-                x_ref_observed_position = (int32_t)second;
+-            len = snprintf(msg, sizeof(msg),
+-                "X REF CAPTURE | ok=%u position=%ld stable=%u "
+-                "HOMED=0 (OBSERVATION ONLY; NO MOTION)\r\n",
+-                (unsigned)allowed, (long)(int32_t)second,
+-                (unsigned)(drift >= -1 && drift <= 1));
+-        }
+-        else /* x ref verify */
+-        {
+-            int64_t offset = (int64_t)(int32_t)second -
+-                             (int64_t)x_ref_observed_position;
+-            bool matched = allowed && x_ref_observation_valid &&
+-                           offset >= -1 && offset <= 1;
+-            if (!matched)
+-                x_ref_observation_valid = false;
+-            len = snprintf(msg, sizeof(msg),
+-                "X REF VERIFY | match=%u current=%ld recorded=%ld "
+-                "HOMED=0 (OBSERVATION ONLY; NO MOTION)\r\n",
+-                (unsigned)matched, (long)(int32_t)second,
+-                (long)x_ref_observed_position);
+-        }
+-    }
+-    if (len > 0)
+-        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
+-                          (uint16_t)((len < (int)sizeof(msg)) ? len :
+-                                      (int)sizeof(msg)-1), HAL_MAX_DELAY);
++        if (capture) {
++            ref_observation_valid[idx] = allowed;
++            axis->homed = false;
++            axis->bench_reference_validated = false;
++            if (allowed) ref_observed_position[idx] = (int32_t)second;
++            snprintf(msg, sizeof(msg),
++                     "%c REF CAPTURE | ok=%u position=%ld stable=%u HOMED=0 NO_MOTION\r\n",
++                     label, (unsigned)allowed, (long)(int32_t)second,
++                     (unsigned)(drift >= -1 && drift <= 1));
++        } else {
++            const int64_t offset = (int64_t)(int32_t)second -
++                                   (int64_t)ref_observed_position[idx];
++            const bool match = allowed && ref_observation_valid[idx] &&
++                               offset >= -1 && offset <= 1;
++            if (!match) ref_observation_valid[idx] = false;
++            snprintf(msg, sizeof(msg),
++                     "%c REF VERIFY | match=%u current=%ld recorded=%ld HOMED=0 NO_MOTION\r\n",
++                     label, (unsigned)match, (long)(int32_t)second,
++                     (long)ref_observed_position[idx]);
++        }
++    }
++    HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), HAL_MAX_DELAY);
+ }
+ 
+ /* Read-only X preflight. Does not establish homing or permit actuation. */
+@@ -1497,9 +1480,13 @@
+     if (strcmp(cmd, "x ref capture") == 0 ||
+         strcmp(cmd, "x ref verify") == 0 ||
+         strcmp(cmd, "x ref status") == 0 ||
+-        strcmp(cmd, "x ref clear") == 0)
+-    {
+-        Console_XRefObservation(cmd);
++        strcmp(cmd, "x ref clear") == 0 ||
++        strcmp(cmd, "z ref capture") == 0 ||
++        strcmp(cmd, "z ref verify") == 0 ||
++        strcmp(cmd, "z ref status") == 0 ||
++        strcmp(cmd, "z ref clear") == 0)
++    {
++        Console_AxisRefObservation(cmd, (cmd[0] == 'x') ? &axis_x : &axis_z);
+         return;
+     }
+     if (strcmp(cmd, "x preflight") == 0)
+@@ -1626,51 +1613,55 @@
+     /* Manual X bench-reference review: no homing and no drive writes.
+      * A captured encoder reading is NOT a physical home. This command
+      * requires a separately reviewed current-session coordinate window.
+-     * It never changes axis_x.homed or opens the motion safety gate. */
+-    if (strcmp(cmd, "x bench ref check") == 0)
+-    {
++     * It never changes axis->homed or opens the motion safety gate. */
++    if (strcmp(cmd, "x bench ref check") == 0 ||
++        strcmp(cmd, "z bench ref check") == 0)
++    {
++        axis_t *axis = (strstr(cmd, "refok z") != NULL || cmd[0] == 'z') ? &axis_z : &axis_x;
++        const unsigned ri = (axis == &axis_x) ? 0U : 1U;
++        const char label = (ri == 0U) ? 'X' : 'Z';
+         uint16_t sw = 0U;
+         uint32_t pos_first = 0U, pos_second = 0U, target = 0U;
+         bool reads =
+-            CANopen_ReadStatusword(1U, &sw, 500U) == HAL_OK &&
+-            CANopen_ReadU32(1U, 0x6064U, 0U, &pos_first, 500U) == HAL_OK &&
+-            CANopen_ReadU32(1U, 0x607AU, 0U, &target, 500U) == HAL_OK;
++            CANopen_ReadStatusword(axis->node_id, &sw, 500U) == HAL_OK &&
++            CANopen_ReadU32(axis->node_id, 0x6064U, 0U, &pos_first, 500U) == HAL_OK &&
++            CANopen_ReadU32(axis->node_id, 0x607AU, 0U, &target, 500U) == HAL_OK;
+         if (reads)
+         {
+             HAL_Delay(50U);
+-            reads = CANopen_ReadU32(1U, 0x6064U, 0U,
++            reads = CANopen_ReadU32(axis->node_id, 0x6064U, 0U,
+                                    &pos_second, 500U) == HAL_OK;
+         }
+         const int64_t drift = (int64_t)(int32_t)pos_second -
+                               (int64_t)(int32_t)pos_first;
+         const int64_t ref_error = (int64_t)(int32_t)pos_second -
+-                                  (int64_t)x_ref_observed_position;
++                                  (int64_t)ref_observed_position[ri];
+         const int64_t target_error = (int64_t)(int32_t)target -
+                                      (int64_t)(int32_t)pos_second;
+         bool checked = reads && !motion_armed &&
+-            Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
+-            !axis_x.safety_gate_ok && axis_x.nmt_state == 0x05U &&
++            Motion_GetAuthState(axis) == MOTION_AUTH_DISABLED &&
++            !axis->safety_gate_ok && axis->nmt_state == 0x05U &&
+             CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
+-            x_ref_observation_valid && drift >= -1 && drift <= 1 &&
++            ref_observation_valid[ri] && drift >= -1 && drift <= 1 &&
+             ref_error >= -1 && ref_error <= 1 &&
+             target_error >= -1 && target_error <= 1 &&
+-            Motion_XBenchWindowContains((int32_t)pos_second) &&
+-            Motion_XBenchWindowContains((int32_t)target) &&
+-            Motion_TargetWithinDriveLimits(1U, (int32_t)pos_second) &&
+-            Motion_TargetWithinDriveLimits(1U, (int32_t)target);
++            Motion_BenchWindowContains(axis, (int32_t)pos_second) &&
++            Motion_BenchWindowContains(axis, (int32_t)target) &&
++            Motion_TargetWithinDriveLimits(axis->node_id, (int32_t)pos_second) &&
++            Motion_TargetWithinDriveLimits(axis->node_id, (int32_t)target);
+         /* Do not turn a passing software check into homing or motion approval.
+          * Physical reference/stop validation is a separate lab process. */
+-        axis_x.bench_reference_validated = false;
++        axis->bench_reference_validated = false;
+         char msg[220];
+         int len = snprintf(msg, sizeof(msg),
+-            "X BENCH REF CHECK | reads=%u observed=%u stable=%u "
++            "%c BENCH REF CHECK | reads=%u observed=%u stable=%u "
+             "window=%u actual=%ld target=%ld checks=%u "
+-            "homed=0 validated=0 ACTUATION=0 NO_WRITE NO_MOTION\r\n",
+-            (unsigned)reads, (unsigned)x_ref_observation_valid,
++            "homed=0 validated=0 ACTUATION=%u NO_WRITE NO_MOTION\r\n",
++            label, (unsigned)reads, (unsigned)ref_observation_valid[ri],
+             (unsigned)(reads && drift >= -1 && drift <= 1),
+-            (unsigned)LAB_X_BENCH_WINDOW_CONFIRMED,
++            (unsigned)(ri == 0U ? LAB_X_BENCH_WINDOW_CONFIRMED : LAB_Z_WINDOW_CONFIRMED),
+             (long)(int32_t)pos_second, (long)(int32_t)target,
+-            (unsigned)checked);
++            (unsigned)checked, (unsigned)LAB_ACTUATION_APPROVED);
+         if (len > 0)
+             HAL_UART_Transmit(&huart3, (uint8_t *)msg,
+                 (uint16_t)((len < (int)sizeof(msg)) ? len :
+@@ -1681,46 +1672,50 @@
+     /* Explicit X-only MANUAL bench reference validation, not homing.
+      * No drive writes. Only validate the current-session encoder observation
+      * while the drive is disabled, inside the approved coordinate window. */
+-    if (strcmp(cmd, "refok x") == 0)
+-    {
++    if (strcmp(cmd, "refok x") == 0 ||
++        strcmp(cmd, "refok z") == 0)
++    {
++        axis_t *axis = (strstr(cmd, "refok z") != NULL || cmd[0] == 'z') ? &axis_z : &axis_x;
++        const unsigned ri = (axis == &axis_x) ? 0U : 1U;
++        const char label = (ri == 0U) ? 'X' : 'Z';
+         uint16_t sw = 0U;
+         uint32_t p1 = 0U, p2 = 0U, target = 0U;
+-        axis_x.bench_reference_validated = false; /* fail closed */
++        axis->bench_reference_validated = false; /* fail closed */
+         bool reads =
+-            CANopen_ReadStatusword(1U, &sw, 500U) == HAL_OK &&
+-            CANopen_ReadU32(1U, 0x6064U, 0U, &p1, 500U) == HAL_OK &&
+-            CANopen_ReadU32(1U, 0x607AU, 0U, &target, 500U) == HAL_OK;
++            CANopen_ReadStatusword(axis->node_id, &sw, 500U) == HAL_OK &&
++            CANopen_ReadU32(axis->node_id, 0x6064U, 0U, &p1, 500U) == HAL_OK &&
++            CANopen_ReadU32(axis->node_id, 0x607AU, 0U, &target, 500U) == HAL_OK;
+         if (reads)
+         {
+             HAL_Delay(50U);
+-            reads = CANopen_ReadU32(1U, 0x6064U, 0U, &p2, 500U) == HAL_OK;
++            reads = CANopen_ReadU32(axis->node_id, 0x6064U, 0U, &p2, 500U) == HAL_OK;
+         }
+         int64_t drift = (int64_t)(int32_t)p2 - (int64_t)(int32_t)p1;
+         int64_t reference_error = (int64_t)(int32_t)p2 -
+-                                  (int64_t)x_ref_observed_position;
++                                  (int64_t)ref_observed_position[ri];
+         int64_t target_error = (int64_t)(int32_t)target -
+                                (int64_t)(int32_t)p2;
+-        bool verified = reads && !motion_armed && !axis_x.homed &&
+-            LAB_X_BENCH_WINDOW_CONFIRMED == 1U &&
+-            x_ref_observation_valid && !axis_x.safety_gate_ok &&
+-            axis_x.nmt_state == 0x05U &&
+-            Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
++        bool verified = reads && !motion_armed && !axis->homed &&
++            (ri == 0U ? LAB_X_BENCH_WINDOW_CONFIRMED : LAB_Z_WINDOW_CONFIRMED) == 1U &&
++            ref_observation_valid[ri] && !axis->safety_gate_ok &&
++            axis->nmt_state == 0x05U &&
++            Motion_GetAuthState(axis) == MOTION_AUTH_DISABLED &&
+             CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
+             drift >= -1 && drift <= 1 &&
+             reference_error >= -1 && reference_error <= 1 &&
+             target_error >= -1 && target_error <= 1 &&
+-            Motion_XBenchWindowContains((int32_t)p2) &&
+-            Motion_XBenchWindowContains((int32_t)target) &&
+-            Motion_TargetWithinDriveLimits(1U, (int32_t)p2) &&
+-            Motion_TargetWithinDriveLimits(1U, (int32_t)target);
+-        axis_x.bench_reference_validated = verified;
++            Motion_BenchWindowContains(axis, (int32_t)p2) &&
++            Motion_BenchWindowContains(axis, (int32_t)target) &&
++            Motion_TargetWithinDriveLimits(axis->node_id, (int32_t)p2) &&
++            Motion_TargetWithinDriveLimits(axis->node_id, (int32_t)target);
++        axis->bench_reference_validated = verified;
+         char msg[180];
+         int len = snprintf(msg, sizeof(msg),
+-            "REF X MANUAL | reads=%u validated=%u actual=%ld target=%ld "
++            "REF %c MANUAL | reads=%u validated=%u actual=%ld target=%ld "
+             "homed=%u actuation=%u NO_WRITE NO_MOTION\r\n",
+-            (unsigned)reads, (unsigned)verified,
++            label, (unsigned)reads, (unsigned)verified,
+             (long)(int32_t)p2, (long)(int32_t)target,
+-            (unsigned)axis_x.homed, (unsigned)LAB_ACTUATION_APPROVED);
++            (unsigned)axis->homed, (unsigned)LAB_ACTUATION_APPROVED);
+         if (len > 0)
+             HAL_UART_Transmit(&huart3, (uint8_t *)msg,
+                 (uint16_t)((len < (int)sizeof(msg)) ? len :
+@@ -1761,7 +1756,8 @@
+             Motion_IsPermitted(axis) &&
+             Motion_GetAuthState(axis) == MOTION_AUTH_DISABLED &&
+             axis->bench_reference_validated &&
+-            (axis != &axis_x || LAB_X_BENCH_WINDOW_CONFIRMED == 1U) &&
++            ((axis == &axis_x && LAB_X_BENCH_WINDOW_CONFIRMED == 1U) ||
++             (axis == &axis_z && LAB_Z_WINDOW_CONFIRMED == 1U)) &&
+             CANopen_ReadU32(axis->node_id, 0x3202U, 0x00U,
+                             &actual_submode, 500U) == HAL_OK &&
+             CANopen_ReadU32(axis->node_id, 0x6064U, 0x00U,
+@@ -1770,9 +1766,8 @@
+                             &stored_raw, 500U) == HAL_OK &&
+             Motion_TargetWithinDriveLimits(axis->node_id, (int32_t)actual_raw) &&
+             Motion_TargetWithinDriveLimits(axis->node_id, (int32_t)stored_raw) &&
+-            (axis != &axis_x ||
+-                (Motion_XBenchWindowContains((int32_t)actual_raw) &&
+-                 Motion_XBenchWindowContains((int32_t)stored_raw))))
++            (Motion_BenchWindowContains(axis, (int32_t)actual_raw) &&
++             Motion_BenchWindowContains(axis, (int32_t)stored_raw)))
+         {
+             int64_t target_error =
+                 (int64_t)(int32_t)stored_raw - (int64_t)(int32_t)actual_raw;
+@@ -1869,9 +1864,8 @@
+         if (!Motion_CalculateBoundedTarget(current_position,
+                 (int32_t)parsed_delta, &target_position) ||
+             !Motion_TargetWithinDriveLimits(axis->node_id, target_position) ||
+-            (axis == &axis_x &&
+-                (!Motion_XBenchWindowContains(current_position) ||
+-                 !Motion_XBenchWindowContains(target_position))))
++            (!Motion_BenchWindowContains(axis, current_position) ||
++             !Motion_BenchWindowContains(axis, target_position)))
+         {
+             const char *error = "MOVE REJECTED | Out of bounds; NO MOTION\r\n";
+             HAL_UART_Transmit(&huart3, (uint8_t *)error, strlen(error), HAL_MAX_DELAY);
+@@ -4063,6 +4057,12 @@
+ 	          {
+ 	              axis_z.heartbeat_last_seen_ms = heartbeat_now_ms;
+ 	              axis_z.nmt_state = nmt_state;
++              if (nmt_state == 0x00U) {
++                  axis_z.homed = false;
++                  axis_z.bench_reference_validated = false;
++                  ref_observation_valid[1] = false;
++                  Motion_AuthDisable(&axis_z);
++              }
+ 	          }
+ 	          const char *state_str;
+ 

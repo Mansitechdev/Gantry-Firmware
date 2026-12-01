@@ -1,0 +1,158 @@
+--- a/Core/Src/motion_control.c
++++ b/Core/Src/motion_control.c
+@@ -541,32 +541,104 @@
+     return MOTION_RESULT_TIMEOUT;
+ }
+ 
+-motion_result_t Motion_HaltAxis(axis_t *axis)
++/* Z standstill observation is independent from a Halt request.  A static
++ * position reading without a preceding Halt never proves a successful stop. */
++static motion_x_stop_report_t z_last_stop_report;
++
++motion_x_stop_report_t Motion_GetLastZStopReport(void)
+ {
+-    uint8_t actual_mode = 0U;
+-    uint32_t actual_submode = 0U;
+-    if (!Motion_IsKnownAxis(axis))
+-        return MOTION_RESULT_COMM_ERROR;
+-    if (axis == &axis_x)
+-        return Motion_HaltXVerified();
+-    /* Preserve the existing Z stop request, but never use this path for
+-     * X stop verification. Z movement is disabled in the bench build. */
+-    if (CANopen_ReadU8(axis->node_id, 0x6061U, 0x00U,
+-                       &actual_mode, 100U) != HAL_OK ||
+-        actual_mode != 1U ||
+-        CANopen_ReadU32(axis->node_id, 0x3202U, 0x00U,
+-                        &actual_submode, 100U) != HAL_OK)
++    return z_last_stop_report;
++}
++
++bool Motion_ZReadStopFeedback(motion_x_stop_report_t *report)
++{
++    uint16_t sw = 0U;
++    uint32_t velocity = 0U, p1 = 0U, p2 = 0U;
++    if (report == NULL) return false;
++    memset(report, 0, sizeof(*report));
++    if (CANopen_ReadStatusword(axis_z.node_id, &sw, 100U) != HAL_OK ||
++        CANopen_ReadU32(axis_z.node_id, 0x606CU, 0U, &velocity, 100U) != HAL_OK ||
++        CANopen_ReadU32(axis_z.node_id, 0x6064U, 0U, &p1, 100U) != HAL_OK)
++        return false;
++    HAL_Delay(100U);
++    if (CANopen_ReadU32(axis_z.node_id, 0x6064U, 0U, &p2, 100U) != HAL_OK)
++        return false;
++    report->feedback_ok = true;
++    report->statusword = sw;
++    report->velocity = (int32_t)velocity;
++    report->position_first = (int32_t)p1;
++    report->position_second = (int32_t)p2;
++    const int64_t vel = (int64_t)(int32_t)velocity;
++    const int64_t step = (int64_t)(int32_t)p2 - (int64_t)(int32_t)p1;
++    report->velocity_near_zero = vel >= -1 && vel <= 1;
++    report->position_stable = step >= -1 && step <= 1;
++    report->status_bit10 = (sw & 0x0400U) != 0U;
++    return true;
++}
++
++/* This only verifies a software Halt response, not a safety-rated stop.
++ * Lock down authorization when anything fails, and request Quick Stop as a
++ * fallback.  Neither CAN transmit success nor Quick Stop imply standstill. */
++static motion_result_t Motion_HaltZVerified(void)
++{
++    uint8_t mode = 0U;
++    uint32_t submode = 0U;
++    uint16_t sw = 0U;
++    motion_x_stop_report_t sample;
++    memset(&z_last_stop_report, 0, sizeof(z_last_stop_report));
++    axis_z.safety_gate_ok = false;
++#if defined(MOTION_LAB_BUILD) && (MOTION_LAB_BUILD == 1)
++    if (LAB_ACTUATION_APPROVED == 0U)
+         return MOTION_RESULT_COMM_ERROR;
+-    axis->drive_submode_0x3202 = actual_submode;
+-    if (CANopen_SendRPDO1(axis->rpdo1_cob_id,
+-                           CIA402_CONTROLWORD_HALT,
+-                           1, actual_submode) != HAL_OK)
++#endif
++    if (CANopen_ReadU8(axis_z.node_id, 0x6061U, 0U, &mode, 100U) != HAL_OK ||
++        mode != 1U ||
++        CANopen_ReadU32(axis_z.node_id, 0x3202U, 0U, &submode, 100U) != HAL_OK ||
++        CANopen_ReadStatusword(axis_z.node_id, &sw, 100U) != HAL_OK ||
++        CIA402_DecodeState(sw) != CIA402_STATE_OPERATION_ENABLED)
+     {
+-        Motion_AuthFault(axis);
++        Motion_AuthFault(&axis_z);
+         return MOTION_RESULT_COMM_ERROR;
+     }
+-    axis->safety_gate_ok = false;
+-    return MOTION_RESULT_OK;
++    axis_z.drive_submode_0x3202 = submode;
++    z_last_stop_report.halt_attempted = true;
++    if (CANopen_SendRPDO1(axis_z.rpdo1_cob_id,
++                          CIA402_CONTROLWORD_HALT, 1, submode) != HAL_OK)
++        goto stop_unconfirmed;
++
++    const uint32_t start = HAL_GetTick();
++    while ((uint32_t)(HAL_GetTick() - start) < 1500U)
++    {
++        if (Motion_ZReadStopFeedback(&sample) &&
++            sample.velocity_near_zero && sample.position_stable &&
++            sample.status_bit10 &&
++            CIA402_DecodeState(sample.statusword) == CIA402_STATE_OPERATION_ENABLED)
++        {
++            z_last_stop_report = sample;
++            z_last_stop_report.halt_attempted = true;
++            z_last_stop_report.stop_verified = true;
++            return MOTION_RESULT_OK;
++        }
++        if (sample.feedback_ok)
++        {
++            z_last_stop_report = sample;
++            z_last_stop_report.halt_attempted = true;
++        }
++    }
++
++stop_unconfirmed:
++    z_last_stop_report.quick_stop_attempted = true;
++    z_last_stop_report.quick_stop_tx_ok =
++        (CANopen_SendRPDO1(axis_z.rpdo1_cob_id, 0x0002U, 1, submode) == HAL_OK);
++    Motion_AuthFault(&axis_z);
++    return MOTION_RESULT_TIMEOUT;
++}
++
++motion_result_t Motion_HaltAxis(axis_t *axis)
++{
++    if (!Motion_IsKnownAxis(axis)) return MOTION_RESULT_COMM_ERROR;
++    if (axis == &axis_x) return Motion_HaltXVerified();
++    return Motion_HaltZVerified();
+ }
+ /* Timed Halt experiment: separate from the blocking target-completion path.
+  * The CANopen transactions are still blocking, but motion starts before the
+@@ -853,14 +925,13 @@
+     if (started)
+     {
+         /* Attempt BOTH stops regardless of the first stop's outcome.
+-         * X Halt has independent standstill verification; Z's current Halt
+-         * routine only acknowledges transmission. Treat Z as UNVERIFIED. */
++         * A transmitted Halt or Quick Stop never by itself proves standstill. */
+         report->x_halt_requested=true;
+         (void)Motion_HaltAxis(&axis_x);
+         report->x_stop_observed=Motion_GetLastXStopReport().stop_verified;
+         report->z_halt_requested=true;
+         (void)Motion_HaltAxis(&axis_z);
+-        report->z_stop_observed=false;
++        report->z_stop_observed=Motion_GetLastZStopReport().stop_verified;
+         Motion_AuthFault(&axis_x);
+         Motion_AuthFault(&axis_z);
+     }
+--- a/Core/Inc/motion_control.h
++++ b/Core/Inc/motion_control.h
+@@ -73,6 +73,10 @@
+ } motion_x_stop_report_t;
+ bool Motion_XReadStopFeedback(motion_x_stop_report_t *report);
+ motion_x_stop_report_t Motion_GetLastXStopReport(void);
++/* Same standstill observations for Z; stop_verified requires a successful
++ * software Halt + feedback, never just static encoder feedback. */
++bool Motion_ZReadStopFeedback(motion_x_stop_report_t *report);
++motion_x_stop_report_t Motion_GetLastZStopReport(void);
+ 
+ motion_result_t Motion_HaltAxis(
+     axis_t *axis);

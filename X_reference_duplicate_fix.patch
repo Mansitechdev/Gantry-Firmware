@@ -1,0 +1,117 @@
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -1124,91 +1124,6 @@
+                                       (int)sizeof(msg)-1), HAL_MAX_DELAY);
+ }
+ 
+-/* X reference OBSERVATION only. Not a homing or movement authorization.
+- * A physical datum must be established and independently checked before
+- * a future, separate homing procedure may set axis_x.homed.
+- * RAM-only: cleared on MCU reset or observed X CANopen BOOT-UP. */
+-static bool x_ref_observation_valid = false;
+-static int32_t x_ref_observed_position = 0;
+-
+-static void Console_XRefObservation(const char *cmd)
+-{
+-    char msg[180];
+-    int len = 0;
+-    if (strcmp(cmd, "x ref clear") == 0)
+-    {
+-        x_ref_observation_valid = false;
+-        axis_x.homed = false;
+-        axis_x.bench_reference_validated = false;
+-        len = snprintf(msg, sizeof(msg),
+-            "X REF | observation cleared; HOMED=0; NO MOTION\r\n");
+-    }
+-    else if (strcmp(cmd, "x ref status") == 0)
+-    {
+-        len = snprintf(msg, sizeof(msg),
+-            "X REF | captured=%u position=%ld homed=%u validated=%u "
+-            "(OBSERVATION ONLY; NO MOTION)\r\n",
+-            (unsigned)x_ref_observation_valid,
+-            (long)x_ref_observed_position,
+-            (unsigned)axis_x.homed,
+-            (unsigned)axis_x.bench_reference_validated);
+-    }
+-    else
+-    {
+-        uint16_t statusword = 0U;
+-        uint32_t first = 0U, second = 0U;
+-        /* A stationary, disabled drive is required even for recording. */
+-        bool allowed =
+-            axis_x.nmt_state == 0x05U &&
+-            axis_x.heartbeat_last_seen_ms != 0U &&
+-            (HAL_GetTick() - axis_x.heartbeat_last_seen_ms) <= 15000U &&
+-            Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
+-            CANopen_ReadStatusword(axis_x.node_id, &statusword, 500U) == HAL_OK &&
+-            CIA402_DecodeState(statusword) == CIA402_STATE_SWITCH_ON_DISABLED &&
+-            CANopen_ReadU32(axis_x.node_id, 0x6064U, 0x00U, &first, 500U) == HAL_OK;
+-        if (allowed)
+-        {
+-            HAL_Delay(50U);
+-            allowed = CANopen_ReadU32(axis_x.node_id, 0x6064U, 0x00U,
+-                                      &second, 500U) == HAL_OK;
+-        }
+-        int64_t drift = (int64_t)(int32_t)second - (int64_t)(int32_t)first;
+-        allowed = allowed && drift >= -1 && drift <= 1;
+-        if (strcmp(cmd, "x ref capture") == 0)
+-        {
+-            /* A captured reading is NOT automatically a valid home. */
+-            x_ref_observation_valid = allowed;
+-            axis_x.homed = false;
+-            axis_x.bench_reference_validated = false;
+-            if (allowed)
+-                x_ref_observed_position = (int32_t)second;
+-            len = snprintf(msg, sizeof(msg),
+-                "X REF CAPTURE | ok=%u position=%ld stable=%u "
+-                "HOMED=0 (OBSERVATION ONLY; NO MOTION)\r\n",
+-                (unsigned)allowed, (long)(int32_t)second,
+-                (unsigned)(drift >= -1 && drift <= 1));
+-        }
+-        else /* x ref verify */
+-        {
+-            int64_t offset = (int64_t)(int32_t)second -
+-                             (int64_t)x_ref_observed_position;
+-            bool matched = allowed && x_ref_observation_valid &&
+-                           offset >= -1 && offset <= 1;
+-            if (!matched)
+-                x_ref_observation_valid = false;
+-            len = snprintf(msg, sizeof(msg),
+-                "X REF VERIFY | match=%u current=%ld recorded=%ld "
+-                "HOMED=0 (OBSERVATION ONLY; NO MOTION)\r\n",
+-                (unsigned)matched, (long)(int32_t)second,
+-                (long)x_ref_observed_position);
+-        }
+-    }
+-    if (len > 0)
+-        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
+-                          (uint16_t)((len < (int)sizeof(msg)) ? len :
+-                                      (int)sizeof(msg)-1), HAL_MAX_DELAY);
+-}
+-
+ /* Read-only X preflight. Does not establish homing or permit actuation. */
+ static void Console_XPreflight(void)
+ {
+@@ -1298,14 +1213,6 @@
+         Console_XRefObservation(cmd);
+         return;
+     }
+-    if (strcmp(cmd, "x ref capture") == 0 ||
+-        strcmp(cmd, "x ref verify") == 0 ||
+-        strcmp(cmd, "x ref status") == 0 ||
+-        strcmp(cmd, "x ref clear") == 0)
+-    {
+-        Console_XRefObservation(cmd);
+-        return;
+-    }
+     if (strcmp(cmd, "x preflight") == 0)
+     {
+         Console_XPreflight();
+@@ -3719,7 +3626,6 @@
+ 	                  axis_x.homed = false;
+ 	                  axis_x.bench_reference_validated = false;
+                   x_ref_observation_valid = false;
+-                  x_ref_observation_valid = false;
+ 
+ 	                  /* Revoke authorization without inventing a new fault.
+ 	                     Existing latched software faults remain latched. */

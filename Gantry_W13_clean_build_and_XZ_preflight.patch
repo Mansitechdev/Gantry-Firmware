@@ -1,0 +1,114 @@
+--- a/Core/Src/motion_control.c
++++ b/Core/Src/motion_control.c
+@@ -575,12 +575,6 @@
+     int32_t target_position, uint32_t profile_velocity,
+     uint32_t delay_ms, motion_halt_test_report_t *report)
+ {
+-    uint32_t raw_pos = 0U, raw_min = 0U, raw_max = 0U;
+-    uint8_t actual_mode = 0U;
+-    uint32_t actual_submode = 0U;
+-    uint16_t sw = 0U;
+-    bool started = false;
+-    motion_result_t result = MOTION_RESULT_COMM_ERROR;
+     if (report == NULL) return MOTION_RESULT_COMM_ERROR;
+     memset(report, 0, sizeof(*report));
+     report->last_hal = HAL_OK;
+@@ -589,6 +583,14 @@
+     (void)target_position; (void)profile_velocity; (void)delay_ms;
+     return MOTION_RESULT_COMM_ERROR;
+ #else
++    /* These declarations are only needed in the separately enabled motion
++     * experiment. A locked lab build should compile without unused warnings. */
++    uint32_t raw_pos = 0U, raw_min = 0U, raw_max = 0U;
++    uint8_t actual_mode = 0U;
++    uint32_t actual_submode = 0U;
++    uint16_t sw = 0U;
++    bool started = false;
++    motion_result_t result = MOTION_RESULT_COMM_ERROR;
+     if (!Motion_IsPermitted(&axis_x) || !axis_x.safety_gate_ok ||
+         !axis_x.bench_reference_validated ||
+         Motion_GetAuthState(&axis_x) != MOTION_AUTH_READY ||
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -1573,15 +1573,74 @@
+ #endif
+         return;
+     }
+-    /* These coordinated motion features need an audited nonblocking state
+-     * machine, deterministic CAN TX ordering and validated stop behavior.
+-     * Make commands explicit, but never silently execute sequential moves. */
+-    if (strncmp(cmd, "move xz ", 8) == 0 ||
+-        strncmp(cmd, "movesync ", 9) == 0)
++    /* A read-only feasibility preview for coordinated profile-position moves.
++     * This is intentionally NOT a move implementation. Z stop/feedback must be
++     * validated before dual-axis CAN writes can be authorized. */
++    if (strncmp(cmd, "move xz ", 8) == 0)
++    {
++        long dx = 0L, dz = 0L;
++        char extra = '\0';
++        if (sscanf(cmd, "move xz %ld %ld %c", &dx, &dz, &extra) != 2 ||
++            dx == 0L || dz == 0L ||
++            dx < -(long)MOTION_LAB_MAX_DELTA ||
++            dx > (long)MOTION_LAB_MAX_DELTA ||
++            dz < -(long)MOTION_LAB_MAX_DELTA ||
++            dz > (long)MOTION_LAB_MAX_DELTA)
++        {
++            const char *msg =
++                "XZ PREFLIGHT REJECTED | syntax: move xz <dx> <dz>, bounded nonzero deltas; NO_WRITE NO_MOTION\r\n";
++            HAL_UART_Transmit(&huart3, (uint8_t *)msg,
++                              (uint16_t)strlen(msg), HAL_MAX_DELAY);
++            return;
++        }
++        axis_t *axes[2] = {&axis_x, &axis_z};
++        long deltas[2] = {dx, dz};
++        for (unsigned i = 0U; i < 2U; i++)
++        {
++            axis_t *a = axes[i];
++            uint32_t pos = 0U, stored = 0U, min_raw = 0U, max_raw = 0U;
++            uint16_t sw = 0U;
++            int32_t requested = 0;
++            bool feedback = CANopen_ReadStatusword(a->node_id, &sw, 500U) == HAL_OK &&
++                CANopen_ReadU32(a->node_id, 0x6064U, 0U, &pos, 500U) == HAL_OK &&
++                CANopen_ReadU32(a->node_id, 0x607AU, 0U, &stored, 500U) == HAL_OK &&
++                CANopen_ReadU32(a->node_id, 0x607DU, 1U, &min_raw, 500U) == HAL_OK &&
++                CANopen_ReadU32(a->node_id, 0x607DU, 2U, &max_raw, 500U) == HAL_OK;
++            bool target_ok = feedback && Motion_CalculateBoundedTarget(
++                (int32_t)pos, (int32_t)deltas[i], &requested);
++            bool window = target_ok && Motion_BenchWindowContains(a, (int32_t)pos) &&
++                Motion_BenchWindowContains(a, requested);
++            bool drive_limits = target_ok &&
++                ((int32_t)min_raw < (int32_t)max_raw) &&
++                (int32_t)pos >= (int32_t)min_raw &&
++                (int32_t)pos <= (int32_t)max_raw &&
++                requested >= (int32_t)min_raw &&
++                requested <= (int32_t)max_raw;
++            bool reference = a->bench_reference_validated;
++            char msg[280];
++            int n = snprintf(msg, sizeof(msg),
++                "XZ PREFLIGHT | axis=%c reads=%u sw=0x%04X actual=%ld "
++                "stored=%ld requested=%ld ref=%u window=%u drive_limits=%u "
++                "limits=[%ld,%ld] ACTUATION=%u NO_WRITE NO_MOTION\r\n",
++                (i == 0U) ? 'X' : 'Z', (unsigned)feedback,
++                (unsigned)sw, (long)(int32_t)pos, (long)(int32_t)stored,
++                (long)requested, (unsigned)reference, (unsigned)window,
++                (unsigned)drive_limits, (long)(int32_t)min_raw,
++                (long)(int32_t)max_raw, (unsigned)LAB_ACTUATION_APPROVED);
++            if (n > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
++                (uint16_t)((n < (int)sizeof(msg)) ? n : (int)sizeof(msg)-1),
++                HAL_MAX_DELAY);
++        }
++        const char *blocked =
++            "XZ MOVE BLOCKED | coordinated start, dual-axis completion and verified Z stop not implemented; NO_WRITE NO_MOTION\r\n";
++        HAL_UART_Transmit(&huart3, (uint8_t *)blocked,
++                          (uint16_t)strlen(blocked), HAL_MAX_DELAY);
++        return;
++    }
++    if (strncmp(cmd, "movesync ", 9) == 0)
+     {
+         const char *msg =
+-            "COORDINATED MOTION BLOCKED | nonblocking TX, feedback and stop "
+-            "verification not implemented; NO_WRITE NO_MOTION\r\n";
++            "MOVESYNC BLOCKED | synchronous PDO type, TPDO freshness, axis-specific limits and dual-axis stop not validated; NO_WRITE NO_MOTION\r\n";
+         HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), HAL_MAX_DELAY);
+         return;
+     }

@@ -1,0 +1,43 @@
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -1081,6 +1081,40 @@
+         (unsigned)axis_x.bench_reference_validated,
+         (unsigned)(LAB_ACTUATION_APPROVED != 0U),
+         (unsigned)preflight_ok);
++    if (len > 0)
++        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
++            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg) - 1),
++            HAL_MAX_DELAY);
++
++    /* Separate communication success from motion readiness.  This report
++     * only diagnoses prerequisites; it never sets homed/reference flags,
++     * writes CANopen objects, or opens any motor authorization gate. */
++    int64_t distance_low = (int64_t)x - (int64_t)low;
++    int64_t distance_high = (int64_t)high - (int64_t)x;
++    len = snprintf(msg, sizeof(msg),
++        "X BLOCKERS | sdo=%u disabled=%u limits_valid=%u "
++        "actual_in_limits=%u target_in_limits=%u target_match=%u "
++        "homed=%u ref=%u lock=%u\r\n",
++        (unsigned)readable, (unsigned)disabled,
++        (unsigned)(readable && low < high),
++        (unsigned)(readable && low < high && x >= low && x <= high),
++        (unsigned)(readable && low < high && t >= low && t <= high),
++        (unsigned)(readable && target_ok),
++        (unsigned)axis_x.homed, (unsigned)axis_x.bench_reference_validated,
++        (unsigned)(LAB_ACTUATION_APPROVED == 0U));
++    if (len > 0)
++        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
++            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg) - 1),
++            HAL_MAX_DELAY);
++
++    /* Signed 64-bit distance calculations avoid overflowing around a
++     * 32-bit encoder wrap.  Negative distance denotes a limit violation. */
++    len = snprintf(msg, sizeof(msg),
++        "X OFFSETS | target_minus_actual=%lld "
++        "actual_minus_min=%lld max_minus_actual=%lld "
++        "(DRIVE UNITS; NOT MM)\r\n",
++        (long long)diff, (long long)distance_low,
++        (long long)distance_high);
+     if (len > 0)
+         HAL_UART_Transmit(&huart3, (uint8_t *)msg,
+             (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg) - 1),

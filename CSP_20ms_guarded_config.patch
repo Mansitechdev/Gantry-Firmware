@@ -1,0 +1,204 @@
+--- a/Core/Inc/can_driver.h
++++ b/Core/Inc/can_driver.h
+@@ -35,6 +35,8 @@
+ void CAN_Driver_CancelXTargetWrite(void);
+ /* One-shot SDO permits: Z 0x60FF=0 or Z 0x607A=fresh observed position.
+  * The default build always returns false. */
++bool CAN_Driver_ArmCSPPeriodWrite(uint8_t node_id, uint8_t subindex, uint8_t value);
++void CAN_Driver_CancelCSPPeriodWrite(void);
+ bool CAN_Driver_ArmZPrepWrite(uint16_t index, uint32_t value);
+ void CAN_Driver_CancelZPrepWrite(void);
+ 
+--- a/Core/Inc/lab_motion_limits.h
++++ b/Core/Inc/lab_motion_limits.h
+@@ -87,6 +87,22 @@
+ #if (LAB_PDO_TYPE_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED != 0U)
+ #error "PDO configuration writes may not coexist with actuation"
+ #endif
++/* CSP interpolation-period SDO configuration, separated from all motion builds. */
++#ifndef LAB_CSP_PERIOD_WRITE_ENABLE
++#define LAB_CSP_PERIOD_WRITE_ENABLE 0U
++#endif
++#if (LAB_CSP_PERIOD_WRITE_ENABLE != 0U) && (LAB_CSP_PERIOD_WRITE_ENABLE != 1U)
++#error "LAB_CSP_PERIOD_WRITE_ENABLE must be 0 or 1"
++#endif
++#if (LAB_CSP_PERIOD_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED != 0U)
++#error "CSP period configuration must not coexist with actuation"
++#endif
++#if (LAB_CSP_PERIOD_WRITE_ENABLE == 1U) && defined(ENABLE_Z_MOTION) && (ENABLE_Z_MOTION != 0U)
++#error "CSP period configuration requires ENABLE_Z_MOTION=0"
++#endif
++#if (LAB_CSP_PERIOD_WRITE_ENABLE == 1U) && (LAB_PDO_TYPE_WRITE_ENABLE == 1U)
++#error "CSP period configuration must not coexist with PDO-type configuration"
++#endif
+ /* Independent Z envelope. No position reference or safe travel assumption by default. */
+ #ifndef LAB_Z_WINDOW_CONFIRMED
+ #define LAB_Z_WINDOW_CONFIRMED 0U
+--- a/Core/Src/can_driver.c
++++ b/Core/Src/can_driver.c
+@@ -62,6 +62,36 @@
+ void CAN_Driver_CancelZPrepWrite(void)
+ {
+     z_prep_write_armed = false;
++}
++/* One-shot authorization for exact CSP 20 ms SDOs, nodes X/Z only. */
++static bool csp_period_write_armed = false;
++#if (LAB_CSP_PERIOD_WRITE_ENABLE == 1U) && (CAN_TX_LEVEL == CAN_TX_LEVEL_CONFIG)
++static uint8_t csp_period_write_node = 0U;
++static uint8_t csp_period_write_sub = 0U;
++static uint8_t csp_period_write_value = 0U;
++#endif
++bool CAN_Driver_ArmCSPPeriodWrite(uint8_t node_id, uint8_t subindex, uint8_t value)
++{
++#if (LAB_CSP_PERIOD_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U) && \
++    (CAN_TX_LEVEL == CAN_TX_LEVEL_CONFIG)
++    axis_t *a = node_id == 1U ? &axis_x : (node_id == 3U ? &axis_z : NULL);
++    if (a == NULL || a->nmt_state != 0x7FU || a->safety_gate_ok ||
++        Motion_GetAuthState(a) != MOTION_AUTH_DISABLED ||
++        !((subindex == 1U && value == 20U) ||
++          (subindex == 2U && value == 0xFDU))) return false;
++    csp_period_write_node = node_id;
++    csp_period_write_sub = subindex;
++    csp_period_write_value = value;
++    csp_period_write_armed = true;
++    return true;
++#else
++    (void)node_id; (void)subindex; (void)value;
++    return false;
++#endif
++}
++void CAN_Driver_CancelCSPPeriodWrite(void)
++{
++    csp_period_write_armed = false;
+ }
+ static volatile uint32_t rx_head = 0U;
+ static volatile uint32_t rx_tail = 0U;
+@@ -325,7 +355,25 @@
+         d[0] == 0x40U && d[4] == 0U && d[5] == 0U &&
+         d[6] == 0U && d[7] == 0U)
+         return true;
+-#if (CAN_TX_LEVEL == CAN_TX_LEVEL_CONFIG) && (LAB_PDO_TYPE_WRITE_ENABLE == 1U)
++#if (CAN_TX_LEVEL == CAN_TX_LEVEL_CONFIG)
++#if (LAB_CSP_PERIOD_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U)
++    if (csp_period_write_armed && h->DLC == 8U &&
++        h->StdId == (uint32_t)(0x600U + csp_period_write_node) &&
++        (csp_period_write_node == 1U || csp_period_write_node == 3U) &&
++        d[0] == 0x2FU && d[1] == 0xC2U && d[2] == 0x60U &&
++        d[3] == csp_period_write_sub && d[4] == csp_period_write_value &&
++        d[5] == 0U && d[6] == 0U && d[7] == 0U)
++    {
++        axis_t *a = csp_period_write_node == 1U ? &axis_x : &axis_z;
++        if (a->nmt_state == 0x7FU && !a->safety_gate_ok &&
++            Motion_GetAuthState(a) == MOTION_AUTH_DISABLED)
++        {
++            csp_period_write_armed = false;
++            return true;
++        }
++    }
++#endif
++#if (LAB_PDO_TYPE_WRITE_ENABLE == 1U)
+     /* Restrict downloads to PDO transmission-type objects, subindex 2.
+      * These write operations require a separately selected CONFIG build. */
+     if (h->DLC == 8U && (h->StdId == 0x601U || h->StdId == 0x603U) &&
+@@ -340,11 +388,14 @@
+         (d[4] == 1U || d[4] == 255U) &&
+         d[5] == 0U && d[6] == 0U && d[7] == 0U)
+         return true;
++#endif /* LAB_PDO_TYPE_WRITE_ENABLE */
++#if (LAB_PDO_TYPE_WRITE_ENABLE == 1U)
+     /* Only individually addressed NMT Start, Stop and Pre-operational. */
+     if (h->StdId == 0x000U && h->DLC == 2U &&
+         (d[1] == 1U || d[1] == 3U) &&
+         (d[0] == 0x01U || d[0] == 0x02U || d[0] == 0x80U))
+         return true;
++#endif /* LAB_PDO_TYPE_WRITE_ENABLE */
+ #elif CAN_TX_LEVEL == CAN_TX_LEVEL_MOTION
+ #if (LAB_Z_PREP_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U) && \
+     (LAB_Z_WINDOW_CONFIRMED == 1U)
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -1373,6 +1373,84 @@
+                     (uint16_t)((length < (int)sizeof(message)) ? length :
+                                (int)sizeof(message) - 1), HAL_MAX_DELAY);
+         }
++        return;
++    }
++    /* CSP interpolation-period configuration. Never sets mode, controlword,
++     * NMT state, target, or SYNC. Must be a dedicated CONFIG/nonactuating build. */
++    if (strncmp(cmd, "csp period set ", 15) == 0)
++    {
++        char axis_char = 0, extra = 0;
++        unsigned requested = 0U;
++        const bool parsed = sscanf(cmd, "csp period set %c %u %c",
++                                   &axis_char, &requested, &extra) == 2 &&
++                            (axis_char == 'x' || axis_char == 'z') && requested == 20U;
++        if (!parsed)
++        {
++            const char *msg = "CSP PERIOD | usage: csp period set x|z 20; NO_WRITE\r\n";
++            HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), HAL_MAX_DELAY);
++            return;
++        }
++#if (LAB_CSP_PERIOD_WRITE_ENABLE == 1U) && (LAB_ACTUATION_APPROVED == 0U) && \
++    (CAN_TX_LEVEL == CAN_TX_LEVEL_CONFIG)
++        axis_t *axis = axis_char == 'x' ? &axis_x : &axis_z;
++        uint16_t sw = 0U;
++        uint8_t previous_units = 0U, previous_exp = 0U;
++        uint8_t new_units = 0U, new_exp = 0U;
++        uint32_t supported = 0U;
++        const bool safe = !motion_armed && !axis->safety_gate_ok &&
++            axis->nmt_state == 0x7FU &&
++            Motion_GetAuthState(axis) == MOTION_AUTH_DISABLED &&
++            CANopen_ReadStatusword(axis->node_id, &sw, 500U) == HAL_OK &&
++            CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
++            CANopen_ReadU32(axis->node_id, 0x6502U, 0U, &supported, 500U) == HAL_OK &&
++            (supported & (1UL << 7)) != 0U &&
++            CANopen_ReadU8(axis->node_id, 0x60C2U, 1U, &previous_units, 500U) == HAL_OK &&
++            CANopen_ReadU8(axis->node_id, 0x60C2U, 2U, &previous_exp, 500U) == HAL_OK;
++        HAL_StatusTypeDef units_ack = HAL_ERROR, exp_ack = HAL_ERROR;
++        bool verified = false;
++        if (safe)
++        {
++            /* Do not rewrite an already correct value. */
++            if (previous_exp == 0xFDU) exp_ack = HAL_OK;
++            else if (CAN_Driver_ArmCSPPeriodWrite(axis->node_id, 2U, 0xFDU))
++            {
++                exp_ack = CANopen_SDO_Write8Confirmed(axis->node_id, 0x60C2U,
++                                                        2U, 0xFDU, 500U);
++                CAN_Driver_CancelCSPPeriodWrite();
++            }
++            if (exp_ack == HAL_OK)
++            {
++                if (previous_units == 20U) units_ack = HAL_OK;
++                else if (CAN_Driver_ArmCSPPeriodWrite(axis->node_id, 1U, 20U))
++                {
++                    units_ack = CANopen_SDO_Write8Confirmed(axis->node_id,
++                                          0x60C2U, 1U, 20U, 500U);
++                    CAN_Driver_CancelCSPPeriodWrite();
++                }
++            }
++            verified = units_ack == HAL_OK && exp_ack == HAL_OK &&
++                CANopen_ReadU8(axis->node_id, 0x60C2U, 1U, &new_units, 500U) == HAL_OK &&
++                CANopen_ReadU8(axis->node_id, 0x60C2U, 2U, &new_exp, 500U) == HAL_OK &&
++                new_units == 20U && new_exp == 0xFDU &&
++                CANopen_ReadStatusword(axis->node_id, &sw, 500U) == HAL_OK &&
++                CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED;
++        }
++        CAN_Driver_CancelCSPPeriodWrite();
++        char msg[260];
++        int len = snprintf(msg, sizeof(msg),
++            "CSP PERIOD SET | axis=%c node=%u safe=%u old=%u/%d "
++            "exp_ack=%d units_ack=%d new=%u/%d verified=%u "
++            "NO_ENABLE NO_MOTION\r\n",
++            axis_char, (unsigned)axis->node_id, (unsigned)safe,
++            (unsigned)previous_units, (int)(int8_t)previous_exp,
++            (int)exp_ack, (int)units_ack, (unsigned)new_units,
++            (int)(int8_t)new_exp, (unsigned)verified);
++        if (len > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
++            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg)-1), HAL_MAX_DELAY);
++#else
++        const char *msg = "CSP PERIOD BLOCKED | dedicated CONFIG build required; NO_WRITE NO_MOTION\r\n";
++        HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), HAL_MAX_DELAY);
++#endif
+         return;
+     }
+     /* No CSP write/enable/streaming path exists in this stage.  In particular,

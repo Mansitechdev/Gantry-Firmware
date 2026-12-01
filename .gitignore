@@ -1,0 +1,39 @@
+
+# Generated build directories
+/Debug/
+/Release/
+/Lab/
+/Lab_*/
+/Motion_lab_*/
+/CSP_20ms_CONFIG/
+/X_Target_Reconcile_CONFIG/
+
+# Historical backups
+/C5_*_backup/
+/backup_*/
+/.cproject.backup
+/.cproject.modified_*
+
+# Generated compiler outputs
+*.o
+*.d
+*.su
+*.cyclo
+*.elf
+*.hex
+*.bin
+*.map
+*.list
+
+# IDE metadata and temporary files
+.metadata/
+*.swp
+*~
+
+# Stray experiment files
+/cycle_count
+/x1,
+/x2,
+/x1_feedback_age_ms
+/x2_feedback_age_ms
+*.bak

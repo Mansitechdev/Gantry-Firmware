@@ -1,0 +1,88 @@
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -1310,6 +1310,85 @@
+ 
+ void Console_HandleCommand(const char *cmd)
+ {
++    /* Z preparation PREVIEW ONLY. Never writes an SDO or enables a drive.
++     * This diagnostic is usable with both actuation and Z locked. */
++    if (strcmp(cmd, "zprep") == 0)
++    {
++        uint16_t sw = 0U;
++        uint32_t actual = 0U, target = 0U, vel = 0U;
++        uint32_t limit_min = 0U, limit_max = 0U;
++        const bool ok_sw = CANopen_ReadStatusword(3U, &sw, 500U) == HAL_OK;
++        const bool ok_actual = CANopen_ReadU32(3U, 0x6064U, 0U, &actual, 500U) == HAL_OK;
++        const bool ok_target = CANopen_ReadU32(3U, 0x607AU, 0U, &target, 500U) == HAL_OK;
++        const bool ok_vel = CANopen_ReadU32(3U, 0x60FFU, 0U, &vel, 500U) == HAL_OK;
++        const bool ok_min = CANopen_ReadU32(3U, 0x607DU, 1U, &limit_min, 500U) == HAL_OK;
++        const bool ok_max = CANopen_ReadU32(3U, 0x607DU, 2U, &limit_max, 500U) == HAL_OK;
++        const bool disabled = ok_sw &&
++            CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED;
++        const bool no_limits = ok_min && ok_max && limit_min == 0U && limit_max == 0U;
++        char msg[260];
++        int len = snprintf(msg, sizeof(msg),
++            "ZPREP REVIEW | reads=%u sw=0x%04X disabled=%u actual=%ld "
++            "target=%ld vel=%ld limits=[%ld,%ld] DRIVE_LIMITS=%s "
++            "window=%u ACTUATION=%u BLOCKED NO_WRITE NO_MOTION\r\n",
++            (unsigned)(ok_sw && ok_actual && ok_target && ok_vel && ok_min && ok_max),
++            (unsigned)sw, (unsigned)disabled, (long)(int32_t)actual,
++            (long)(int32_t)target, (long)(int32_t)vel,
++            (long)(int32_t)limit_min, (long)(int32_t)limit_max,
++            no_limits ? "OFF" : ((ok_min && ok_max) ? "PRESENT" : "UNREADABLE"),
++            (unsigned)LAB_Z_WINDOW_CONFIRMED, (unsigned)LAB_ACTUATION_APPROVED);
++        if (len > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
++            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg)-1), HAL_MAX_DELAY);
++        return;
++    }
++    /* Read the actual RPDO and TPDO maps rather than trusting default layouts. */
++    if (strcmp(cmd, "pdo map x") == 0 || strcmp(cmd, "pdo map z") == 0)
++    {
++        const uint8_t node = (cmd[8] == 'x') ? 1U : 3U;
++        char msg[128];
++        for (uint8_t kind = 0U; kind < 4U; ++kind)
++        {
++            const uint16_t comm_index = (kind < 2U) ? (uint16_t)(0x1400U + kind) :
++                                        (uint16_t)(0x1800U + (kind - 2U));
++            const uint16_t map_index = (kind < 2U) ? (uint16_t)(0x1600U + kind) :
++                                       (uint16_t)(0x1A00U + (kind - 2U));
++            uint8_t transmission = 0U, count = 0U;
++            const bool type_ok = CANopen_ReadU8(node, comm_index, 2U,
++                                                &transmission, 500U) == HAL_OK;
++            const bool count_ok = CANopen_ReadU8(node, map_index, 0U,
++                                                 &count, 500U) == HAL_OK;
++            int len = snprintf(msg, sizeof(msg),
++                "PDO MAP | node=%u comm=0x%04X type=%s%u map=0x%04X entries=%s%u NO_WRITE\r\n",
++                (unsigned)node, (unsigned)comm_index, type_ok ? "" : "ERR:",
++                (unsigned)transmission, (unsigned)map_index,
++                count_ok ? "" : "ERR:", (unsigned)count);
++            if (len > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
++                (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg)-1), HAL_MAX_DELAY);
++            if (count_ok && count <= 8U)
++            {
++                for (uint8_t sub = 1U; sub <= count; ++sub)
++                {
++                    uint32_t entry = 0U;
++                    const bool entry_ok = CANopen_ReadU32(node, map_index, sub,
++                                                           &entry, 500U) == HAL_OK;
++                    len = snprintf(msg, sizeof(msg),
++                        "PDO ENTRY | node=%u map=0x%04X sub=%u ok=%u raw=0x%08lX NO_WRITE\r\n",
++                        (unsigned)node, (unsigned)map_index, (unsigned)sub,
++                        (unsigned)entry_ok, (unsigned long)entry);
++                    if (len > 0) HAL_UART_Transmit(&huart3, (uint8_t *)msg,
++                        (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg)-1), HAL_MAX_DELAY);
++                    if (!entry_ok) break;
++                }
++            }
++        }
++        return;
++    }
++    if (strncmp(cmd, "pdo type ", 9) == 0)
++    {
++        const char *msg = "PDO TYPE | configuration write not enabled in locked review build; NO_WRITE\r\n";
++        HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), HAL_MAX_DELAY);
++        return;
++    }
+     if (strcmp(cmd, "x homing stage2") == 0)
+     {
+         Console_XHomingStage2();

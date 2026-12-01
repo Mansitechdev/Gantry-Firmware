@@ -1,0 +1,82 @@
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -1259,8 +1259,79 @@
+             HAL_MAX_DELAY);
+ }
+ 
++/* Stage 2 X-only homing review FSM. This FSM is intentionally read-only.
++ * It must NEVER issue CiA 402 enable, opmode writes, or homing start RPDOs.
++ * It must NEVER mark an axis homed or validate a physical reference. */
++typedef enum {
++    X_HOME_REVIEW_CHECK_COMM = 0,
++    X_HOME_REVIEW_CHECK_DISABLED,
++    X_HOME_REVIEW_CHECK_METHOD,
++    X_HOME_REVIEW_CHECK_REFERENCE,
++    X_HOME_REVIEW_LOCKED
++} x_home_review_state_t;
++
++static void Console_XHomingStage2(void)
++{
++    x_home_review_state_t state = X_HOME_REVIEW_CHECK_COMM;
++    uint16_t sw = 0U;
++    uint8_t method = 0U;
++    uint8_t mode = 0U;
++    uint32_t actual = 0U;
++    bool comm_ok = false;
++    bool disabled_ok = false;
++    bool method_ok = false;
++    bool reference_ok = false;
++
++    /* Sequential read-only review: short-circuit on failed prerequisites. */
++    comm_ok = CANopen_ReadStatusword(1U, &sw, 500U) == HAL_OK &&
++              CANopen_ReadU8(1U, 0x6098U, 0U, &method, 500U) == HAL_OK &&
++              CANopen_ReadU8(1U, 0x6061U, 0U, &mode, 500U) == HAL_OK &&
++              CANopen_ReadU32(1U, 0x6064U, 0U, &actual, 500U) == HAL_OK;
++    if (comm_ok)
++    {
++        state = X_HOME_REVIEW_CHECK_DISABLED;
++        disabled_ok = axis_x.nmt_state == 0x05U &&
++                      CIA402_DecodeState(sw) == CIA402_STATE_SWITCH_ON_DISABLED &&
++                      !motion_armed &&
++                      Motion_GetAuthState(&axis_x) == MOTION_AUTH_DISABLED &&
++                      !axis_x.safety_gate_ok;
++    }
++    if (comm_ok && disabled_ok)
++    {
++        state = X_HOME_REVIEW_CHECK_METHOD;
++        method_ok = method == 35U;
++    }
++    if (comm_ok && disabled_ok && method_ok)
++    {
++        state = X_HOME_REVIEW_CHECK_REFERENCE;
++        /* Observation alone is NOT a machine reference. */
++        reference_ok = axis_x.bench_reference_validated;
++    }
++    /* No EXECUTE state exists. Even fully passing checks stay locked. */
++    if (comm_ok && disabled_ok && method_ok && reference_ok)
++        state = X_HOME_REVIEW_LOCKED;
++
++    char msg[240];
++    int len = snprintf(msg, sizeof(msg),
++        "X HOMING STAGE2 | state=%u comm=%u disabled=%u method35=%u "
++        "reference=%u sw=%04X mode=%u actual=%ld "
++        "HOMING_AUTHORIZED=0 NO_WRITE NO_ENABLE NO_MOTION\r\n",
++        (unsigned)state, (unsigned)comm_ok, (unsigned)disabled_ok,
++        (unsigned)method_ok, (unsigned)reference_ok, (unsigned)sw,
++        (unsigned)mode, (long)(int32_t)actual);
++    if (len > 0)
++        HAL_UART_Transmit(&huart3, (uint8_t *)msg,
++            (uint16_t)((len < (int)sizeof(msg)) ? len : (int)sizeof(msg) - 1),
++            HAL_MAX_DELAY);
++}
++
+ void Console_HandleCommand(const char *cmd)
+ {
++    if (strcmp(cmd, "x homing stage2") == 0)
++    {
++        Console_XHomingStage2();
++        return;
++    }
+     if (strcmp(cmd, "x homing preflight") == 0)
+     {
+         Console_XHomingPreflight();
