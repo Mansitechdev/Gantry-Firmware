@@ -7,7 +7,11 @@
 #include <stddef.h>
 
 #define PDO_TIMEOUT_MS 300U
-#define NMT_TIMEOUT_MS 1500U
+/* Drives send heartbeats every 10 s (0x1017 = 10000) and nmt_state is only
+ * updated from heartbeats, so freshness and NMT-transition waits must cover
+ * more than one heartbeat period. */
+#define HB_FRESH_MS 25000U
+#define NMT_TIMEOUT_MS 25000U
 static const uint16_t comm[4] = {0x1400U,0x1401U,0x1800U,0x1801U};
 static const uint16_t map[4] = {0x1600U,0x1601U,0x1A00U,0x1A01U};
 static const uint8_t map_count[4] = {3U,2U,2U,1U};
@@ -30,7 +34,7 @@ static bool context_ok(const transaction_t *t, const axis_t *a)
         !CANopen_SYNC_IsEnabled() && !CANopen_SYNC_GetState()->tx_pending &&
         Motion_GetAuthState(a)==MOTION_AUTH_DISABLED && !a->safety_gate_ok &&
         (a->nmt_state==0x05U || a->nmt_state==0x7FU) && a->heartbeat_last_seen_ms!=0U &&
-        (uint32_t)(HAL_GetTick()-a->heartbeat_last_seen_ms)<=NMT_TIMEOUT_MS;
+        (uint32_t)(HAL_GetTick()-a->heartbeat_last_seen_ms)<=HB_FRESH_MS;
 }
 static bool disabled(transaction_t *t, axis_t *a)
 {
