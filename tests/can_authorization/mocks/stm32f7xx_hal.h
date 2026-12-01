@@ -5,7 +5,9 @@
 
 typedef enum {
     HAL_OK = 0,
-    HAL_ERROR = 1
+    HAL_ERROR = 1,
+    HAL_BUSY = 2,
+    HAL_TIMEOUT = 3
 } HAL_StatusTypeDef;
 
 typedef struct {
@@ -29,6 +31,8 @@ typedef struct {
 typedef struct {
     CAN_InitTypeDef Init;
     void *Instance;
+    uint32_t State;
+    uint32_t ErrorCode;
 } CAN_HandleTypeDef;
 
 typedef struct {
@@ -85,6 +89,10 @@ HAL_StatusTypeDef HAL_CAN_AddTxMessage(
     CAN_HandleTypeDef *, CAN_TxHeaderTypeDef *,
     uint8_t *, uint32_t *);
 
+uint32_t HAL_GetTick(void);
+uint32_t HAL_CAN_GetError(CAN_HandleTypeDef *);
+uint32_t HAL_CAN_GetTxMailboxesFreeLevel(CAN_HandleTypeDef *);
+uint32_t __get_IPSR(void);
 uint32_t __get_PRIMASK(void);
 void __disable_irq(void);
 void __set_PRIMASK(uint32_t);

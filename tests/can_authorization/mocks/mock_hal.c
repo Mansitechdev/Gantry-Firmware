@@ -59,3 +59,10 @@ void __set_PRIMASK(uint32_t value)
 {
     (void)value;
 }
+
+/* Host-only deterministic HAL stubs for TX diagnostics. */
+CAN_HandleTypeDef hcan1 = {0};
+uint32_t HAL_GetTick(void) { static uint32_t tick; return tick++; }
+uint32_t HAL_CAN_GetError(CAN_HandleTypeDef *h) { return h->ErrorCode; }
+uint32_t HAL_CAN_GetTxMailboxesFreeLevel(CAN_HandleTypeDef *h) { (void)h; return 3U; }
+uint32_t __get_IPSR(void) { return 0U; }
