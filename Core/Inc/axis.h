@@ -57,6 +57,7 @@ typedef struct
     bool config_write_active; /* true only during a checked SDO transaction */
     bool fault_reset_active;  /* true only during the explicit clear sequence */
     bool csp_pdo_verified; /* Published only after a successful paired transaction. */
+    int32_t csp_initial_target; /* Verified stationary target at enable. */
     bool prepared;
     int8_t requested_mode;
 } axis_t;

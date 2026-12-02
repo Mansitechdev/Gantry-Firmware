@@ -165,6 +165,11 @@ int main(void) {
     verdict("C4 unconfirmed reset retains fault",Motion_ClearFault(&axis_x)!=MOTION_RESULT_OK && Motion_GetAuthState(&axis_x)==MOTION_AUTH_FAULT);
     reset(&axis_z);
     verdict("C4 CSP not enabled before CSP integration",Motion_EnableAxis(&axis_z,8,9,500)!=MOTION_RESULT_OK && event_count==0);
+    reset(&axis_z); axis_z.csp_pdo_verified=true;
+    verdict("C12 verified CSP mode 8 enable",Motion_EnableAxis(&axis_z,8,9,500)==MOTION_RESULT_OK &&
+        ordered(3) && axis_z.current_mode==8 && axis_z.csp_initial_target==10 && !axis_z.safety_gate_ok);
+    reset(&axis_x); axis_x.csp_pdo_verified=true; fx.reject_mode=true;
+    verdict("C12 CSP mode mismatch prevents enable",Motion_EnableAxis(&axis_x,8,9,500)!=MOTION_RESULT_OK && count_code(0x1000F)==0);
     printf("\nC4 Results: %u passed, %u failed\n",passes,failures);
     return failures?1:0;
 }

@@ -317,11 +317,14 @@ static bool CAN_Driver_IsAllowed(const CAN_TxHeaderTypeDef *h, const uint8_t *d)
             return a->fault_reset_active && !Motion_IsSystemArmed() &&
                    auth == MOTION_AUTH_FAULT && !a->safety_gate_ok &&
                    a->cia402_state == CIA402_STATE_FAULT && (a->statusword & 0x0010U) == 0U;
-        /* R5: verified PP initialization may select mode 1 on Shutdown.
+        /* R5: verified initialization may select PP or CSP on Shutdown.
          * All subsequent controlwords must match the verified mode. */
-        /* In this checkpoint SYNC is a disabled-drive diagnostic only. */
-        if (CANopen_SYNC_IsEnabled() || !Motion_IsPermitted(a) || !a->prepared ||
-            a->nmt_state != 0x05U || a->requested_mode != 1 || d[2] != 1U)
+        if (CANopen_SYNC_IsEnabled() || CANopen_SYNC_GetState()->tx_pending ||
+            CANopen_SYNC_GetState()->pending_target || !Motion_IsPermitted(a) || !a->prepared ||
+            a->nmt_state != 0x05U || (int8_t)d[2] != a->requested_mode ||
+            (a->requested_mode != 1 &&
+             !(a->requested_mode == 8 && a->csp_pdo_verified && !CANopen_SYNC_HasTxFault())) ||
+            (a->requested_mode == 1 && a->csp_pdo_verified))
             return false;
         if (auth == MOTION_AUTH_INITIALIZING && !a->safety_gate_ok) {
             if (cw == 0x0006U) return CAN_Driver_PowerStageOff(a);
@@ -330,7 +333,7 @@ static bool CAN_Driver_IsAllowed(const CAN_TxHeaderTypeDef *h, const uint8_t *d)
             return cw == 0x000FU && a->cia402_state == CIA402_STATE_SWITCHED_ON &&
                    Motion_IsEnableSequenceActive(a);
         }
-        return same_mode && a->safety_gate_ok &&
+        return a->requested_mode == 1 && same_mode && a->safety_gate_ok &&
                (auth == MOTION_AUTH_READY || auth == MOTION_AUTH_MOVING) &&
                a->cia402_state == CIA402_STATE_OPERATION_ENABLED &&
                (cw == 0x001FU || cw == 0x000FU);
@@ -338,7 +341,23 @@ static bool CAN_Driver_IsAllowed(const CAN_TxHeaderTypeDef *h, const uint8_t *d)
     if (id == a->rpdo2_cob_id && h->DLC == 8U) {
         int32_t target = (int32_t)CAN_Driver_LE32(d);
         uint32_t velocity = CAN_Driver_LE32(d + 4);
-        return !CANopen_SYNC_IsEnabled() && Motion_IsPermitted(a) && a->prepared && a->safety_gate_ok &&
+        if (a->current_mode == 8 && a->requested_mode == 8) {
+            const canopen_sync_state_t *s = CANopen_SYNC_GetState();
+            uint8_t bit = a == &axis_x ? 1U : 2U;
+            int32_t prev = (s->target_history_mask & bit) ?
+                s->last_confirmed_target[bit == 1U ? 0U : 1U] : a->csp_initial_target;
+            int64_t delta = (int64_t)target - prev;
+            return a->csp_pdo_verified && s->enabled && s->target_gated &&
+                !CANopen_SYNC_HasTxFault() && (s->required_targets & bit) &&
+                !s->pending_target && !s->tx_pending && !(s->confirmed_targets & bit) &&
+                Motion_IsPermitted(a) && a->prepared && a->safety_gate_ok &&
+                a->nmt_state == 0x05U && a->cia402_state == CIA402_STATE_OPERATION_ENABLED &&
+                (auth == MOTION_AUTH_READY || auth == MOTION_AUTH_MOVING) &&
+                a->bench_window_valid && a->bench_reference_validated &&
+                target >= a->bench_min && target <= a->bench_max &&
+                delta >= -1 && delta <= 1 && velocity <= MOTION_LAB_MAX_VELOCITY;
+        }
+        return !a->csp_pdo_verified && !CANopen_SYNC_IsEnabled() && Motion_IsPermitted(a) && a->prepared && a->safety_gate_ok &&
                a->nmt_state == 0x05U && a->current_mode == 1 && a->requested_mode == 1 &&
                a->cia402_state == CIA402_STATE_OPERATION_ENABLED &&
                (auth == MOTION_AUTH_READY || auth == MOTION_AUTH_MOVING) &&

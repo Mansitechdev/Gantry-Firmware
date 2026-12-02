@@ -181,6 +181,38 @@ int main(void)
     verdict("Gated transport does not unlock CSP target policy",CANopen_SYNC_StartTargetGated(1)==HAL_OK &&
         CANopen_SYNC_QueueTarget(1,20,30)==HAL_ERROR && CANopen_SYNC_HasTxFault());
     verdict("Gated transport fault does not send SYNC",CANopen_SYNC_GetCycleCount()==0 && !CANopen_SYNC_IsEnabled());
+    CANopen_SYNC_Init(); test_free_mailboxes=3;
+    axis_x.requested_mode=8; axis_x.current_mode=3; axis_x.prepared=true;
+    axis_x.safety_gate_ok=false; test_x_permitted=true; test_x_auth=MOTION_AUTH_INITIALIZING;
+    axis_x.cia402_state=CIA402_STATE_SWITCH_ON_DISABLED; axis_x.statusword=0;
+    stop[2]=8;
+    check("C12 mode 8 without verified PDO refused",0x201,7,stop,false);
+    axis_x.csp_pdo_verified=true;
+    check("C12 verified mode 8 selection",0x201,7,stop,true);
+    axis_x.current_mode=8; axis_x.cia402_state=CIA402_STATE_SWITCHED_ON;
+    enable[2]=8; test_x_enable_active=true;
+    check("C12 verified mode 8 enable",0x201,7,enable,true);
+    axis_x.cia402_state=CIA402_STATE_OPERATION_ENABLED; test_x_auth=MOTION_AUTH_READY;
+    axis_x.safety_gate_ok=true; axis_x.csp_initial_target=10;
+    target[0]=11;
+    check("C12 CSP target without SYNC refused",0x301,8,target,false);
+    verdict("C12 gated start",CANopen_SYNC_StartTargetGated(1)==HAL_OK);
+    target[0]=12; check("C12 two unit step refused",0x301,8,target,false);
+    target[0]=11; check("C12 one unit step authorized",0x301,8,target,true);
+    axis_x.csp_pdo_verified=false; check("C12 unverified target refused",0x301,8,target,false);
+    axis_x.csp_pdo_verified=true;
+    verdict("C12 target enqueue does not advance history",CANopen_SYNC_QueueTarget(1,11,30)==HAL_OK && CANopen_SYNC_GetState()->target_history_mask==0);
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
+    verdict("C12 matching TXOK advances history",CANopen_SYNC_GetState()->target_history_mask==1 && CANopen_SYNC_GetState()->last_confirmed_target[0]==11);
+    for (unsigned i=0;i<10;i++) CANopen_SYNC_TimerTick();
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
+    target[0]=12; check("C12 next step uses confirmed target",0x301,8,target,true);
+    target[0]=13; check("C12 next two unit step refused",0x301,8,target,false);
+    target[0]=12; axis_x.safety_gate_ok=false;
+    check("C12 closed gate refused",0x301,8,target,false);
+    axis_x.safety_gate_ok=true; axis_x.bench_max=11;
+    check("C12 outside window refused",0x301,8,target,false);
+    CANopen_SYNC_Stop();
     printf("\nResults: %u passed, %u failed\n",passes,failures);
     return failures?1:0;
 }

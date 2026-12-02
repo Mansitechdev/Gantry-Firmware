@@ -21,6 +21,7 @@ static volatile bool sync_abort_requested = false;
 static volatile bool target_abort_requested = false;
 static volatile uint8_t target_submission = 0U;
 static volatile bool sync_submission = false;
+static int32_t pending_position;
 
 /* A free mailbox is not sufficient: its previous completion IRQ may still
  * be pending. At the start of a gated transaction all ownership is idle. */
@@ -66,6 +67,7 @@ void CANopen_SYNC_Init(void)
     sync_state.completed_cycle_count = 0U;
     sync_state.target_gated = false;
     sync_state.required_targets = 0U;
+    sync_state.target_history_mask = 0U;
     sync_state.confirmed_targets = 0U;
     sync_state.pending_target = 0U;
     sync_state.target_mailbox = 0U;
@@ -119,6 +121,7 @@ static HAL_StatusTypeDef Start(uint32_t period_ms, uint8_t mask)
     sync_state.completed_cycle_count = 0U;
     sync_state.target_gated = false;
     sync_state.required_targets = 0U;
+    sync_state.target_history_mask = 0U;
     sync_state.confirmed_targets = 0U;
     sync_state.pending_target = 0U;
     sync_state.target_mailbox = 0U;
@@ -173,11 +176,12 @@ HAL_StatusTypeDef CANopen_SYNC_QueueTarget(uint8_t axis_bit, int32_t position,
     }
     uint32_t mailbox = 0U;
     target_submission = axis_bit;
-    /* Existing production R5 still refuses powered CSP. No raw HAL bypass. */
+    /* Target authorization remains in the production CAN policy. */
     HAL_StatusTypeDef status = CAN_Driver_Transmit(&hcan1, &h, data, &mailbox);
     target_submission = 0U;
     if (status == HAL_OK && (mailbox == CAN_TX_MAILBOX0 || mailbox == CAN_TX_MAILBOX1 || mailbox == CAN_TX_MAILBOX2)) {
         sync_state.target_mailbox = mailbox;
+        pending_position = position;
         sync_state.pending_target = axis_bit;
         target_abort_requested = false;
     } else {
@@ -243,6 +247,7 @@ HAL_StatusTypeDef CANopen_SYNC_ResetFault(void)
     sync_abort_requested = false;
     sync_state.target_gated = false;
     sync_state.required_targets = 0U;
+    sync_state.target_history_mask = 0U;
     sync_state.confirmed_targets = 0U;
     target_abort_requested = false;
     sync_state.timer_ticks = 0U;
@@ -458,8 +463,11 @@ void CANopen_SYNC_TimerTick(void)
 void CANopen_SYNC_OnTxComplete(uint32_t mailbox)
 {
     if (sync_state.pending_target && mailbox == sync_state.target_mailbox) {
-        if (sync_state.enabled && sync_state.target_gated && !sync_tx_fault)
+        if (sync_state.enabled && sync_state.target_gated && !sync_tx_fault) {
+            sync_state.last_confirmed_target[sync_state.pending_target == 1U ? 0U : 1U] = pending_position;
+            sync_state.target_history_mask |= sync_state.pending_target;
             sync_state.confirmed_targets |= sync_state.pending_target;
+        }
         sync_state.pending_target = 0U;
         return;
     }

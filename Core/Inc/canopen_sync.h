@@ -26,6 +26,8 @@ typedef struct
     volatile uint8_t confirmed_targets;
     volatile uint8_t pending_target;
     volatile uint32_t target_mailbox;
+    volatile uint8_t target_history_mask;
+    volatile int32_t last_confirmed_target[2];
 
     /*
      * DWT timestamps.

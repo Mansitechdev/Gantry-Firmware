@@ -4,6 +4,7 @@
 #include "cia402.h"
 #include "canopen_pdo.h"
 #include "can_driver.h"
+#include "canopen_sync.h"
 #include <string.h>
 
 /* X and Z maintain independent authorization states. */
@@ -358,8 +359,11 @@ motion_result_t Motion_EnableAxis(axis_t *a, int8_t mode, uint32_t submode, uint
     uint16_t observed_sw = 0U;
     uint32_t observed_submode = 0U;
     motion_result_t result = MOTION_RESULT_COMM_ERROR;
-    /* CSP is deliberately deferred until PDO/SYNC readiness is implemented. */
-    if (!Motion_IsKnownAxis(a) || mode != 1 || timeout_ms < 100U || timeout_ms > 5000U ||
+    if (!Motion_IsKnownAxis(a) || (mode != 1 && mode != 8) ||
+        (mode == 8 && (!a->csp_pdo_verified || CANopen_SYNC_HasTxFault())) ||
+        (mode == 1 && a->csp_pdo_verified) || CANopen_SYNC_IsEnabled() ||
+        CANopen_SYNC_GetState()->tx_pending || CANopen_SYNC_GetState()->pending_target ||
+        timeout_ms < 100U || timeout_ms > 5000U ||
         !Motion_IsPermitted(a) || Motion_GetAuthState(a) != MOTION_AUTH_DISABLED ||
         !a->bench_reference_validated || a->safety_gate_ok ||
         a->nmt_state != 0x05U) return result;
@@ -388,6 +392,9 @@ motion_result_t Motion_EnableAxis(axis_t *a, int8_t mode, uint32_t submode, uint
         CANopen_ReadStatusword(a->node_id, &observed_sw, 500U) != HAL_OK ||
         CIA402_DecodeState(observed_sw) != CIA402_STATE_SWITCHED_ON ||
         !Motion_IsPermitted(a)) goto failed;
+    if (mode == 8 && (!a->csp_pdo_verified || CANopen_SYNC_IsEnabled() ||
+        CANopen_SYNC_HasTxFault())) goto failed;
+    a->csp_initial_target = a->actual_position;
     a->statusword = observed_sw;
     a->cia402_state = CIA402_STATE_SWITCHED_ON;
     if (a == &axis_x) x_enable_sequence_active = true;
