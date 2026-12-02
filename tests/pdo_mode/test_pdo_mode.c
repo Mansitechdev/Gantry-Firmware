@@ -9,7 +9,7 @@
 extern axis_t axis_x,axis_z;
 extern bool test_system_armed;
 extern motion_auth_state_t test_x_auth,test_z_auth;
-static uint8_t types[2][4],period[2];
+static uint8_t types[2][4],period[2],period_exp[2];
 static uint32_t supported[2],sync_us[2],vel[2],epoch_value;
 static uint16_t statuswords[2];
 static bool invalid_map,invalid_cob,stale,fail_nmt,fail_write,mismatch_write,reboot_write;
@@ -37,7 +37,10 @@ HAL_StatusTypeDef CANopen_ReadU8(uint8_t n,uint16_t idx,uint8_t sub,uint8_t *v,u
         if(idx==comm[j]&&sub==2) { *v=types[i][j]; return HAL_OK; }
         if(idx==map[j]&&sub==0) { *v=counts[j]; return HAL_OK; }
     }
-    if(idx==0x60C2 && (sub==1||sub==2)) { *v=sub==1?period[i]:0xFD; return HAL_OK; }
+    if(idx==0x60C2 && (sub==1||sub==2)) {
+        *v=sub==1?period[i]:period_exp[i];
+        return HAL_OK;
+    }
     return HAL_ERROR;
 }
 HAL_StatusTypeDef CANopen_ReadU32(uint8_t n,uint16_t idx,uint8_t sub,uint32_t *v,uint32_t timeout) {
@@ -58,15 +61,60 @@ HAL_StatusTypeDef CANopen_NMT_Send(uint8_t n,canopen_nmt_command_t c) {
     if(fail_nmt) return HAL_ERROR;
     axis(i)->nmt_state=c==CANOPEN_NMT_PRE_OPERATIONAL?0x7F:5; CAN_Driver_ServiceRx(); return HAL_OK;
 }
-HAL_StatusTypeDef CANopen_SDO_Write8Confirmed(uint8_t n,uint16_t idx,uint8_t sub,uint8_t v,uint32_t timeout) {
-    (void)timeout; unsigned i=(unsigned)node_index(n),j=0; for(;j<4;j++) if(idx==comm[j]) break;
-    assert(j>0&&j<4&&sub==2&&(v==1||v==255));
-    assert(axis(i)->config_write_active && axis(i)->nmt_state==0x7F && !test_system_armed);
-    assert(axis_x.nmt_state==0x7F&&axis_z.nmt_state==0x7F);
-    ++writes; events[events_n++]=20U+i*3U+j-1U;
-    if(fail_write) return HAL_ERROR;
-    if(!mismatch_write) types[i][j]=v;
-    if(reboot_write) ++epoch_value;
+HAL_StatusTypeDef CANopen_SDO_Write8Confirmed(
+    uint8_t n, uint16_t idx, uint8_t sub,
+    uint8_t v, uint32_t timeout)
+{
+    (void)timeout;
+    unsigned i = (unsigned)node_index(n);
+
+    assert(axis(i)->config_write_active);
+    assert(axis(i)->nmt_state == 0x7F);
+    assert(!test_system_armed);
+    assert(axis_x.nmt_state == 0x7F);
+    assert(axis_z.nmt_state == 0x7F);
+
+    /* Simulated interpolation period write. */
+    if (idx == 0x60C2U) {
+        assert(sub == 1U && v == 10U);
+
+        ++writes;
+        events[events_n++] = 40U + i;
+
+        if (fail_write)
+            return HAL_ERROR;
+
+        if (!mismatch_write)
+            period[i] = v;
+
+        if (reboot_write)
+            ++epoch_value;
+
+        return HAL_OK;
+    }
+
+    /* Existing PDO transmission-type write simulation. */
+    unsigned j = 0U;
+
+    for (; j < 4U; j++)
+        if (idx == comm[j])
+            break;
+
+    assert(j > 0U && j < 4U &&
+           sub == 2U && (v == 1U || v == 255U));
+
+    ++writes;
+    events[events_n++] = 20U + i * 3U + j - 1U;
+
+    if (fail_write)
+        return HAL_ERROR;
+
+    if (!mismatch_write)
+        types[i][j] = v;
+
+    if (reboot_write)
+        ++epoch_value;
+
     return HAL_OK;
 }
 static void setup(void) {
@@ -75,7 +123,7 @@ static void setup(void) {
     invalid_map=invalid_cob=stale=fail_nmt=fail_write=mismatch_write=reboot_write=false;
     fake_sync=(canopen_sync_state_t){0}; epoch_value=1;writes=nmts=events_n=0;
     memset(events,0,sizeof(events)); memset(types,255,sizeof(types));
-    for(unsigned i=0;i<2;i++) { axis(i)->nmt_state=5;statuswords[i]=0x0040;vel[i]=0;supported[i]=1UL<<7;period[i]=10;sync_us[i]=10000; }
+    for(unsigned i=0;i<2;i++) { axis(i)->nmt_state=5;statuswords[i]=0x0040;vel[i]=0;supported[i]=1UL<<7;period[i]=10;period_exp[i]=0xFD;sync_us[i]=10000; }
     CAN_Driver_ServiceRx();
 }
 static void verdict(const char *s,bool b) { printf("%s: %s\n",b?"PASS":"FAIL",s); if(b) ++passes; else ++failures; }
@@ -108,6 +156,76 @@ int main(void) {
     setup();reboot_write=true;verdict("Session epoch change stops transaction",!config(PDO_MODE_CSP,&d)&&d.may_have_changed&&writes==1&&nmts==2&&!axis_x.config_write_active);
     setup();verdict("Already-correct PP types cause zero SDO writes",config(PDO_MODE_PP,&d)&&writes==0&&nmts==4);
     setup();types[1][1]=1;verdict("Operational verification catches inconsistent type",!verify(PDO_MODE_PP,&d)&&no_changes());
+    /* F1: interpolation-period validation */
+    setup();
+    period_exp[1]=0xFC;
+    verdict("F1 unexpected exponent refused",
+        !config(PDO_MODE_CSP,&d) && no_changes());
+
+    setup();
+    period[0]=1;
+    period[1]=1;
+    verdict("F1 read-only verification refuses 1 ms",
+        !verify(PDO_MODE_CSP,&d) && no_changes());
+    setup();
+    period[0]=1;
+    period[1]=1;
+    fail_write=true;
+    verdict("F1 failed period write prevents PDO transition",
+    		!config(PDO_MODE_CSP,&d) &&
+    		writes==1 &&
+    		nmts==2 &&
+    		d.may_have_changed &&
+        types[0][1]==255 &&
+        types[1][1]==255 &&
+        !axis_x.config_write_active &&
+        !axis_z.config_write_active);
+
+    setup();
+    period[0]=1;
+    period[1]=1;
+    mismatch_write=true;
+    verdict("F1 period mismatch prevents PDO transition",
+    		!config(PDO_MODE_CSP,&d) &&
+    		writes==1 &&
+    		nmts==2 &&
+    		types[0][1]==255 &&
+        types[1][1]==255 &&
+        !axis_x.config_write_active &&
+        !axis_z.config_write_active);
+
+    setup();
+    period[0]=1;
+    period[1]=1;
+    reboot_write=true;
+    verdict("F1 period transaction rejects session change",
+    		!config(PDO_MODE_CSP,&d) &&
+    		writes==1 &&
+    		nmts==2 &&
+    		types[0][1]==255 &&
+        types[1][1]==255 &&
+        !axis_x.config_write_active &&
+        !axis_z.config_write_active);
+    setup();
+    period[0]=1;
+    period[1]=1;
+    verdict("F1 both periods updated to 10 ms",
+        config(PDO_MODE_CSP,&d) &&
+        period[0]==10 &&
+        period[1]==10 &&
+        writes==8 &&
+        nmts==4 &&
+        verify(PDO_MODE_CSP,&d));
+
+    setup();
+    period[1]=1;
+    verdict("F1 only mismatched period updated",
+        config(PDO_MODE_CSP,&d) &&
+        period[0]==10 &&
+        period[1]==10 &&
+        writes==7 &&
+        nmts==4 &&
+        verify(PDO_MODE_CSP,&d));
     printf("\nPDO mode Results: %u passed, %u failed\n",passes,failures);
-    return failures?1:0;
+    return failures ? 1 : 0;
 }
