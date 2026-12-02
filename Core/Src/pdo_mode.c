@@ -130,8 +130,20 @@ static bool configure_csp_period(transaction_t *t, axis_t *a)
     if (units == 10U)
         return true;
 
-    /* Configuration changes require separate bench validation. */
-    return set_diag(t,a,0x60C2U,1U,10U,units);
+    /* Only the observed 1 ms -> 10 ms transition is permitted.
+     * The exponent is already -3 and is verified, not rewritten. */
+    if (!disabled(t,a)) return false;
+    if (a->nmt_state != 0x7FU)
+        return set_diag(t,a,0U,0U,0x7FU,a->nmt_state);
+    t->d->may_have_changed=true;
+    a->config_write_active=true;
+    HAL_StatusTypeDef sent=CANopen_SDO_Write8Confirmed(
+        a->node_id,0x60C2U,1U,10U,PDO_TIMEOUT_MS);
+    a->config_write_active=false;
+    if (sent!=HAL_OK || !context_ok(t,a) || a->nmt_state!=0x7FU)
+        return set_diag(t,a,0x60C2U,1U,10U,UINT32_MAX);
+    return read8_eq(t,a,0x60C2U,1U,10U) &&
+           read8_eq(t,a,0x60C2U,2U,0xFDU);
 }
 static bool transition(transaction_t *t, axis_t *a, uint8_t target)
 {
@@ -228,6 +240,10 @@ bool PdoMode_Configure(axis_t *x, axis_t *z, pdo_mode_t mode,
     d->stage=4U;
     for (unsigned i=0;i<2;i++) if (!transition(&t,axes[i],0x05U)) return false;
     d->stage=5U;
-    for (unsigned i=0;i<2;i++) if (!verify_types(&t,axes[i],mode)) return false;
+    for (unsigned i=0;i<2;i++) {
+        if (!verify_types(&t,axes[i],mode)) return false;
+        if (mode==PDO_MODE_CSP && !csp_prerequisites(&t,axes[i],false)) return false;
+    }
+    if (!disabled(&t,x) || !disabled(&t,z)) return false;
     d->stage=0U; return true;
 }

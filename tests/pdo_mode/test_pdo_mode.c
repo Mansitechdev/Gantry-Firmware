@@ -165,8 +165,11 @@ int main(void) {
     setup();
     period[0]=1;
     period[1]=1;
+    for (unsigned i=0;i<2;i++)
+        for (unsigned j=1;j<4;j++) types[i][j]=1;
     verdict("F1 read-only verification refuses 1 ms",
-        !verify(PDO_MODE_CSP,&d) && no_changes());
+        !verify(PDO_MODE_CSP,&d) && no_changes() &&
+        d.index==0x60C2U && d.subindex==1U && d.observed==1U);
     setup();
     period[0]=1;
     period[1]=1;
@@ -209,12 +212,14 @@ int main(void) {
     setup();
     period[0]=1;
     period[1]=1;
+    const unsigned f1_order[]={10,11,40,41,20,21,22,23,24,25,30,31};
     verdict("F1 both periods updated to 10 ms",
         config(PDO_MODE_CSP,&d) &&
         period[0]==10 &&
         period[1]==10 &&
         writes==8 &&
-        nmts==4 &&
+        nmts==4 && events_n==12 &&
+        memcmp(events,f1_order,sizeof(f1_order))==0 &&
         verify(PDO_MODE_CSP,&d));
 
     setup();
