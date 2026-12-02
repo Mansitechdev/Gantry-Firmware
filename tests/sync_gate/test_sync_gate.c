@@ -86,5 +86,21 @@ int main(void) {
     verdict("pre-completion, future, stale feedback rejected",!CANopen_SYNC_FeedbackIsCurrent(&cycle,119,140,1000)&&!CANopen_SYNC_FeedbackIsCurrent(&cycle,150,140,1000)&&!CANopen_SYNC_FeedbackIsCurrent(&cycle,130,10100,1000));
     cycle.scheduled_dwt=UINT32_MAX-10U; cycle.completed_dwt=UINT32_MAX-2U;
     verdict("DWT wrap accepted for current cycle",CANopen_SYNC_FeedbackIsCurrent(&cycle,2,5,1000));
+    init(); CANopen_SYNC_StartTargetGated(1);
+    verdict("C12 clean finish refuses zero completed cycles",CANopen_SYNC_FinishTargetGated()==HAL_BUSY && s->enabled);
+    CANopen_SYNC_QueueTarget(1,0,30);
+    verdict("C12 clean finish refuses pending target",CANopen_SYNC_FinishTargetGated()==HAL_BUSY);
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
+    verdict("C12 clean finish refuses unapplied target",CANopen_SYNC_FinishTargetGated()==HAL_BUSY);
+    tick(10);
+    verdict("C12 clean finish refuses pending SYNC",CANopen_SYNC_FinishTargetGated()==HAL_BUSY);
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
+    test_completion_flags=CAN_FLAG_RQCP0;
+    verdict("C12 clean finish refuses unresolved IRQ",CANopen_SYNC_FinishTargetGated()==HAL_BUSY);
+    test_completion_flags=0;
+    verdict("C12 clean finish after completed cycle",CANopen_SYNC_FinishTargetGated()==HAL_OK && !s->enabled && !CANopen_SYNC_HasTxFault());
+    tick(20); verdict("C12 no further SYNC after clean finish",sync_sent==1);
+    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_Stop();
+    verdict("C12 abort remains latched and cannot clean finish",CANopen_SYNC_HasTxFault() && CANopen_SYNC_FinishTargetGated()==HAL_BUSY);
     printf("\nSYNC gate Results: %u passed, %u failed\n",passed,failed); return failed?1:0;
 }

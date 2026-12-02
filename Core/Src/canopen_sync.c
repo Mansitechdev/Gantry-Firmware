@@ -230,6 +230,28 @@ void CANopen_SYNC_Stop(void)
      */
 }
 
+HAL_StatusTypeDef CANopen_SYNC_FinishTargetGated(void)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (!sync_state.enabled || !sync_state.target_gated || sync_tx_fault ||
+        sync_state.pending_target || sync_state.tx_pending || sync_state.confirmed_targets ||
+        sync_state.completed_cycle_count == 0U ||
+        sync_state.completed_cycle_count != sync_state.cycle_count ||
+        hcan1.State != HAL_CAN_STATE_LISTENING ||
+        (HAL_CAN_GetError(&hcan1) & HAL_CAN_ERROR_BOF) != 0U || !ControllerIdle()) {
+        __set_PRIMASK(primask);
+        return HAL_BUSY;
+    }
+    sync_state.enabled = false;
+    sync_state.timer_ticks = 0U;
+    sync_state.target_gated = false;
+    sync_state.required_targets = 0U;
+    sync_state.target_history_mask = 0U;
+    __set_PRIMASK(primask);
+    return HAL_OK;
+}
+
 HAL_StatusTypeDef CANopen_SYNC_ResetFault(void)
 {
     uint32_t primask = __get_PRIMASK();

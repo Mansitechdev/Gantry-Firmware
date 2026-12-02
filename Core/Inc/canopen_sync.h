@@ -60,6 +60,8 @@ void CANopen_SYNC_Init(void);
 HAL_StatusTypeDef CANopen_SYNC_Start(uint32_t period_ms);
 
 void CANopen_SYNC_Stop(void);
+/* Clean transport completion only; does not disable a drive or certify standstill. */
+HAL_StatusTypeDef CANopen_SYNC_FinishTargetGated(void);
 /* Explicit reset: stopped, no pending frame, all mailboxes idle, no bus-off. */
 HAL_StatusTypeDef CANopen_SYNC_ResetFault(void);
 
