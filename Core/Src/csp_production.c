@@ -2,6 +2,7 @@
 #include "csp_exchange.h"
 #include "canopen_sync.h"
 #include "canopen_pdo.h"
+#include "canopen_sdo.h"
 #include "can_driver.h"
 #include "motion_control.h"
 #include "lab_motion_limits.h"
@@ -244,7 +245,8 @@ csp_production_report_t CspProduction_Run(uint8_t mask,
         axes[i]->safety_gate_ok=true;
     }
     TimingLog_Start();
-    if (CANopen_SYNC_StartTargetGated(mask)!=HAL_OK) {
+    if (!hooks->session_ok(hooks->context) || cancelled(&c) ||
+        CANopen_SYNC_StartTargetGated(mask)!=HAL_OK) {
         r.run.reason=CSP_CHECK_TRANSPORT; r.run.abort_requested=true; shutdown(&c,true); return r;
     }
     r.started=true;
@@ -263,6 +265,100 @@ csp_production_report_t CspProduction_Run(uint8_t mask,
             r.run.reason=CSP_CHECK_TRANSPORT; r.run.abort_requested=true;
             shutdown(&c,true);
         }
+    }
+    return r;
+}
+
+/* The command owns only axes for which it has attempted initialization.
+ * Do not automatically remove torque from an unexpected, unrelated axis. */
+static bool startup_ok(const csp_production_hooks_t *h, uint32_t began)
+{
+    const canopen_sync_state_t *s=CANopen_SYNC_GetState();
+    return (uint32_t)(HAL_GetTick()-began)<CSP_STARTUP_REVIEW_BUDGET_MS &&
+        h->session_ok(h->context) && !h->cancelled(h->context) &&
+        Motion_IsSystemArmed() && !s->enabled && !s->tx_pending && !s->pending_target &&
+        !CANopen_SYNC_HasTxFault() && !TimingLog_IsRunning();
+}
+
+csp_production_report_t CspProduction_PrepareAndRun(uint8_t mask,
+    const int32_t delta[2], const csp_production_hooks_t *hooks)
+{
+    csp_production_report_t r={.run={.reason=CSP_CHECK_INVALID}};
+    csp_axis_plan_t plans[2]={0};
+    csp_generator_t test;
+    uint32_t began=HAL_GetTick();
+    if (!delta || !mask || (mask & ~3U) || !hooks || !hooks->read_drive ||
+        !hooks->session_ok || !hooks->cancelled || !hooks->heartbeat_timeout_ms ||
+        !hooks->clocks_per_ms || !startup_ok(hooks,began)) return r;
+
+    /* No actuation until BOTH drives have fresh disabled-state evidence and
+     * the entire trajectory is known to fit the selected reference windows. */
+    for (unsigned i=0;i<2;++i) {
+        axis_t *a=axes[i]; uint8_t bit=(uint8_t)(1U<<i); int32_t p=0,v=0;
+        if (!hooks->read_drive(hooks->context,a,&p,&v) || !power_off(a) ||
+            v < -1 || v > 1 || !startup_ok(hooks,began)) goto refused;
+        r.initial_off_mask|=bit;
+        if (!a->csp_pdo_verified || a->nmt_state!=0x05U || !a->heartbeat_last_seen_ms ||
+            HAL_GetTick()-a->heartbeat_last_seen_ms>hooks->heartbeat_timeout_ms ||
+            Motion_GetAuthState(a)!=MOTION_AUTH_DISABLED || a->safety_gate_ok) goto refused;
+        if (mask & bit) {
+            if (!Motion_IsPermitted(a) || !a->bench_reference_validated || !a->bench_window_valid)
+                goto refused;
+            plans[i]=(csp_axis_plan_t){p,a->bench_min,a->bench_max,delta[i]};
+        }
+    }
+    if (!Csp_GeneratorInit(&test,mask,plans) || test.cycles+100U>TIMING_LOG_CAPACITY)
+        goto refused;
+
+    /* The enable step and cyclic run are one command. Record ownership
+     * BEFORE calling enable, because a failed enable may have sent 0x0F. */
+    for (unsigned i=0;i<2;++i) if (mask & (1U<<i)) {
+        axis_t *a=axes[i];
+        if (!startup_ok(hooks,began)) goto refused;
+        r.enable_attempted_mask|=(uint8_t)(1U<<i);
+        if (Motion_EnableAxis(a,8,a->drive_submode_0x3202,CSP_STARTUP_REVIEW_BUDGET_MS)!=MOTION_RESULT_OK ||
+            !startup_ok(hooks,began)) goto refused;
+    }
+
+    /* Recheck the first axis too, after the last axis has initialized. Do
+     * not silently regenerate a trajectory from a changed starting point. */
+    for (unsigned i=0;i<2;++i) {
+        axis_t *a=axes[i]; int32_t p=0,v=0;
+        if (!hooks->read_drive(hooks->context,a,&p,&v) || v < -1 || v > 1 ||
+            !startup_ok(hooks,began)) goto refused;
+        if (!(mask & (1U<<i))) { if (!power_off(a)) goto refused; continue; }
+        uint32_t target=0,min=0,max=0;
+        if (CANopen_ReadU32(a->node_id,0x607AU,0U,&target,200U)!=HAL_OK ||
+            CANopen_ReadU32(a->node_id,0x607DU,1U,&min,200U)!=HAL_OK ||
+            CANopen_ReadU32(a->node_id,0x607DU,2U,&max,200U)!=HAL_OK ||
+            !startup_ok(hooks,began) || p!=plans[i].start ||
+            (int32_t)target!=p || a->csp_initial_target!=p ||
+            (int32_t)min!=plans[i].minimum || (int32_t)max!=plans[i].maximum)
+            goto refused;
+    }
+    if (!startup_ok(hooks,began) ||
+        !CspProduction_Healthy(mask,hooks->heartbeat_timeout_ms,false)) goto refused;
+    {
+        const uint8_t owned=r.enable_attempted_mask, initial=r.initial_off_mask;
+        r=CspProduction_Run(mask,plans,hooks);
+        r.enable_attempted_mask=owned; r.initial_off_mask=initial;
+    }
+    /* The lower-level runner can refuse before it owns the scheduler. In
+     * that case the command must still request shutdown for attempted axes. */
+    if ((r.enable_attempted_mask & ~r.shutdown_attempted_mask)!=0U) goto refused;
+    return r;
+refused:
+    if (r.run.reason==CSP_CHECK_INVALID) {
+        if (hooks->cancelled(hooks->context)) r.run.reason=CSP_CHECK_CANCELLED;
+        else if ((uint32_t)(HAL_GetTick()-began)>=CSP_STARTUP_REVIEW_BUDGET_MS)
+            r.run.reason=CSP_CHECK_TRANSPORT;
+    }
+    if ((r.enable_attempted_mask & ~r.shutdown_attempted_mask)!=0U) {
+        if (r.run.reason==CSP_CHECK_OK) r.run.reason=CSP_CHECK_TRANSPORT;
+        run_context_t c={.hooks=hooks,.report=&r,
+            .mask=(uint8_t)(r.enable_attempted_mask & ~r.shutdown_attempted_mask)};
+        r.run.abort_requested=true;
+        shutdown(&c,true);
     }
     return r;
 }

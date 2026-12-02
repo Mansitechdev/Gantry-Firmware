@@ -170,6 +170,12 @@ int main(void) {
         ordered(3) && axis_z.current_mode==8 && axis_z.csp_initial_target==10 && !axis_z.safety_gate_ok);
     reset(&axis_x); axis_x.csp_pdo_verified=true; fx.reject_mode=true;
     verdict("C12 CSP mode mismatch prevents enable",Motion_EnableAxis(&axis_x,8,9,500)!=MOTION_RESULT_OK && count_code(0x1000F)==0);
+    reset(&axis_x); Motion_AuthFault(&axis_x); Motion_AuthDisable(&axis_x);
+    verdict("P2 actual X authorization fault survives disable cleanup",
+        Motion_GetAuthState(&axis_x)==MOTION_AUTH_FAULT && !axis_x.prepared && !axis_x.safety_gate_ok);
+    reset(&axis_z); Motion_AuthFault(&axis_z); Motion_AuthDisable(&axis_z);
+    verdict("P2 actual Z authorization fault survives disable cleanup",
+        Motion_GetAuthState(&axis_z)==MOTION_AUTH_FAULT && !axis_z.prepared && !axis_z.safety_gate_ok);
     printf("\nC4 Results: %u passed, %u failed\n",passes,failures);
     return failures?1:0;
 }

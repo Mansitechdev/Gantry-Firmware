@@ -5,6 +5,7 @@
 #include "canopen_sync.h"
 #include "can_driver.h"
 #include "canopen_pdo.h"
+#include "canopen_sdo.h"
 #include "motion_control.h"
 #include "timing_log.h"
 #include <stdio.h>
@@ -22,6 +23,10 @@ static unsigned sync_sent, targets_sent, stop_attempts, feedback_count, pass, fa
 static unsigned cancel_at_target, session_fail_at_sync;
 static int32_t target[2];
 static bool sync_pending;
+static uint8_t enable_mask, fail_enable_mask, cancel_enable_mask, drift_enable_mask, stale_target_mask;
+static uint8_t fresh_read_mask, fail_read_mask;
+static unsigned enable_calls, session_calls, session_fail_at_call;
+static uint32_t enable_delay_us;
 CAN_HandleTypeDef hcan1;
 DWT_Type mock_dwt;
 uint32_t test_completion_flags;
@@ -47,6 +52,45 @@ bool Motion_IsPermitted(const axis_t *a)
 motion_auth_state_t Motion_GetAuthState(const axis_t *a) { return auth[idx(a)]; }
 void Motion_AuthFault(axis_t *a) { auth[idx(a)]=MOTION_AUTH_FAULT; a->prepared=false; a->safety_gate_ok=false; }
 void Motion_AuthDisable(axis_t *a) { if(auth[idx(a)]!=MOTION_AUTH_FAULT) auth[idx(a)]=MOTION_AUTH_DISABLED; a->prepared=false; a->safety_gate_ok=false; }
+
+/* The orchestration tests exercise the real production lifecycle, with
+ * the existing separately tested motion enable function represented by a
+ * fake drive boundary. A failed enable can have energized its drive. */
+static bool read_drive(void *ctx,axis_t *a,int32_t *p,int32_t *v)
+{
+    (void)ctx; uint8_t bit=(uint8_t)(1U<<idx(a));
+    if (fail_read_mask & bit) return false;
+    fresh_read_mask|=bit; *p=a->actual_position; *v=0; return true;
+}
+motion_result_t Motion_EnableAxis(axis_t *a,int8_t mode,uint32_t submode,uint32_t timeout)
+{
+    (void)submode; (void)timeout;
+    uint8_t bit=(uint8_t)(1U<<idx(a));
+    if (fresh_read_mask!=3U || !armed || !session || mode!=8 ||
+        auth[idx(a)]!=MOTION_AUTH_DISABLED || CANopen_SYNC_IsEnabled()) order_ok=false;
+    ++enable_calls; enable_mask|=bit;
+    a->current_mode=a->requested_mode=8; a->prepared=true;
+    a->statusword=0x8637U; a->cia402_state=CIA402_STATE_OPERATION_ENABLED;
+    a->csp_initial_target=a->actual_position; target[idx(a)]=a->actual_position;
+    auth[idx(a)]=MOTION_AUTH_READY;
+    if (drift_enable_mask&bit) ++a->actual_position;
+    if (stale_target_mask&bit) --target[idx(a)];
+    if (cancel_enable_mask&bit) cancelled=true;
+    clock_us+=enable_delay_us;
+    if (fail_enable_mask&bit) { Motion_AuthFault(a); return MOTION_RESULT_COMM_ERROR; }
+    return MOTION_RESULT_OK;
+}
+HAL_StatusTypeDef CANopen_ReadU32(uint8_t node,uint16_t index,uint8_t sub,uint32_t *value,uint32_t timeout)
+{
+    (void)timeout;
+    unsigned i=node==1U?0U:1U;
+    if ((node!=1U && node!=3U) || !value) return HAL_ERROR;
+    if (index==0x607AU && sub==0U) *value=(uint32_t)target[i];
+    else if (index==0x607DU && sub==1U) *value=(uint32_t)axes[i]->bench_min;
+    else if (index==0x607DU && sub==2U) *value=(uint32_t)axes[i]->bench_max;
+    else return HAL_ERROR;
+    return HAL_OK;
+}
 
 static int32_t le32(const uint8_t *d)
 { return (int32_t)((uint32_t)d[0]|((uint32_t)d[1]<<8)|((uint32_t)d[2]<<16)|((uint32_t)d[3]<<24)); }
@@ -104,9 +148,14 @@ void CAN_Driver_ServiceRx(void)
     if (clock_us>=next_timer) { next_timer+=1000U; CANopen_SYNC_TimerTick(); }
     CANopen_SYNC_CheckTimeout();
 }
-static bool session_ok(void *ctx) { (void)ctx; return session; }
+static bool session_ok(void *ctx)
+{
+    (void)ctx; ++session_calls;
+    if (session_fail_at_call && session_calls>=session_fail_at_call) session=false;
+    return session;
+}
 static bool cancel(void *ctx) { (void)ctx; return cancelled; }
-static const csp_production_hooks_t hooks={.session_ok=session_ok,.cancelled=cancel,.heartbeat_timeout_ms=25000U,.clocks_per_ms=1000U};
+static const csp_production_hooks_t hooks={.session_ok=session_ok,.cancelled=cancel,.heartbeat_timeout_ms=25000U,.clocks_per_ms=1000U,.read_drive=read_drive};
 static const csp_axis_plan_t plans[2]={{157,57,247,3},{130,10,170,-3}};
 static void init(uint8_t mask)
 {
@@ -118,6 +167,9 @@ static void init(uint8_t mask)
     stop_failed_mask=suppress_tx_mask=suppress_feedback_mask=stale_feedback_mask=shutdown_mask=0U;
     targets_sent=sync_sent=feedback_count=stop_attempts=cancel_at_target=session_fail_at_sync=0U;
     armed=session=order_ok=true; cancelled=false;
+    enable_mask=fail_enable_mask=cancel_enable_mask=drift_enable_mask=stale_target_mask=0U;
+    fresh_read_mask=fail_read_mask=0U; enable_calls=0U; enable_delay_us=0U;
+    session_calls=session_fail_at_call=0U;
     axis_x=(axis_t)AXIS_INIT(1U); axis_z=(axis_t)AXIS_INIT(3U);
     for (unsigned i=0;i<2;++i) {
         axis_t *a=axes[i]; bool active=mask&(1U<<i);
@@ -130,6 +182,16 @@ static void init(uint8_t mask)
         a->bench_window_valid=a->bench_reference_validated=active;
         auth[i]=active?MOTION_AUTH_READY:MOTION_AUTH_DISABLED;
         target[i]=a->actual_position;
+    }
+}
+static void init_disabled(uint8_t mask)
+{
+    init(mask);
+    for (unsigned i=0;i<2;++i) {
+        axes[i]->statusword=0x0621U;
+        axes[i]->cia402_state=CIA402_STATE_READY_TO_SWITCH_ON;
+        axes[i]->current_mode=axes[i]->requested_mode=1;
+        axes[i]->prepared=false; auth[i]=MOTION_AUTH_DISABLED;
     }
 }
 static bool stopped(const csp_production_report_t *r,uint8_t mask)
@@ -177,6 +239,60 @@ int main(void)
     verdict("C12 abort reports rejected X shutdown and still attempts Z",stopped(&r,3)&&r.shutdown_enqueued_mask==2&&stop_attempts==2&&auth[0]==MOTION_AUTH_FAULT&&auth[1]==MOTION_AUTH_FAULT&&order_ok);
     init(3); stop_failed_mask=1; r=CspProduction_Run(3,plans,&hooks);
     verdict("C12 clean transport but rejected shutdown is not overall success",r.clean_finished&&r.run.reason==CSP_CHECK_TRANSPORT&&stopped(&r,3)&&r.shutdown_enqueued_mask==2&&auth[0]==MOTION_AUTH_FAULT);
+    /* Readiness: production command owns all enable attempts until shutdown. */
+    const int32_t delta_pair[2]={3,-3};
+    init_disabled(3); r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("P3 combined paired command verifies both off before enabling, then runs and stops",
+        r.initial_off_mask==3U&&r.enable_attempted_mask==3U&&enable_calls==2&&order_ok&&
+        r.run.reason==CSP_CHECK_OK&&r.run.accepted_cycles==110&&stopped(&r,3));
+    init_disabled(1); r=CspProduction_PrepareAndRun(1,delta_pair,&hooks);
+    verdict("P3 combined single X command excludes Z from enable and shutdown",
+        r.run.reason==CSP_CHECK_OK&&r.enable_attempted_mask==1U&&enable_mask==1U&&
+        r.initial_off_mask==3U&&enable_calls==1&&stopped(&r,1)&&order_ok);
+    init_disabled(3); const int32_t bad[2]={250,0}; r=CspProduction_PrepareAndRun(3,bad,&hooks);
+    verdict("P3 out-of-window endpoint refused before any enable or shutdown",
+        !r.started&&r.initial_off_mask==3U&&enable_calls==0&&stop_attempts==0&&targets_sent==0);
+    init_disabled(1); axis_z.statusword=0x8637U; axis_z.cia402_state=CIA402_STATE_OPERATION_ENABLED;
+    r=CspProduction_PrepareAndRun(1,delta_pair,&hooks);
+    verdict("P1 unexpected powered unselected axis refused without removing unowned torque",
+        !r.started&&r.initial_off_mask==1U&&enable_calls==0&&stop_attempts==0&&targets_sent==0);
+    init_disabled(3); fail_read_mask=2U; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("P3 failed disabled-state read prevents all enable attempts",
+        !r.started&&r.initial_off_mask==1U&&enable_calls==0&&stop_attempts==0);
+    init_disabled(3); fail_enable_mask=2U; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("P1 failed second enable shuts down both attempted axes, preserves both faults",
+        !r.started&&r.enable_attempted_mask==3U&&targets_sent==0&&sync_sent==0&&
+        r.run.abort_requested&&stopped(&r,3)&&auth[0]==MOTION_AUTH_FAULT&&auth[1]==MOTION_AUTH_FAULT);
+    init_disabled(3); fail_enable_mask=1U; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("P1 failed first enable requests shutdown only for attempted axis",
+        !r.started&&r.enable_attempted_mask==1U&&enable_calls==1&&stopped(&r,1)&&targets_sent==0);
+    init_disabled(3); stale_target_mask=1U; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("P1 stale post-enable target rejects cyclic start and shuts down both attempted axes",
+        !r.started&&r.enable_attempted_mask==3U&&targets_sent==0&&stopped(&r,3));
+    init_disabled(3); drift_enable_mask=1U; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("P3 changed starting position is not silently replanned",
+        !r.started&&r.enable_attempted_mask==3U&&targets_sent==0&&stopped(&r,3));
+    init_disabled(3); cancel_enable_mask=1U; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("P3 startup cancellation prevents second enable and cyclic start",
+        !r.started&&r.run.reason==CSP_CHECK_CANCELLED&&r.enable_attempted_mask==1U&&
+        enable_calls==1&&targets_sent==0&&stopped(&r,1));
+    init_disabled(3); enable_delay_us=CSP_STARTUP_REVIEW_BUDGET_MS*1000U;
+    r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("P3 expired cooperative startup budget prevents second enable and cyclic start",
+        !r.started&&r.run.reason==CSP_CHECK_TRANSPORT&&r.enable_attempted_mask==1U&&
+        enable_calls==1&&targets_sent==0&&stopped(&r,1));
+    init_disabled(3);
+    /* The thirteenth session check is the lower-level runner's entry check,
+     * after the wrapper's paired preflight/enable/readback checks. */
+    session_fail_at_call=13U; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("P1 runner entry refusal after both enables still requests both shutdowns",
+        !r.started&&r.enable_attempted_mask==3U&&enable_calls==2&&targets_sent==0&&
+        sync_sent==0&&r.run.abort_requested&&stopped(&r,3));
+    init_disabled(3); stale_target_mask=1U; stop_failed_mask=1U;
+    r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("P1 startup refusal reports rejected shutdown and still attempts second axis",
+        !r.started&&r.enable_attempted_mask==3U&&stopped(&r,3)&&
+        r.shutdown_enqueued_mask==2U&&auth[0]==MOTION_AUTH_FAULT&&auth[1]==MOTION_AUTH_FAULT);
     printf("CSP production adapter (simulated bus): %u passed, %u failed\n",pass,fail);
     return fail?1:0;
 }

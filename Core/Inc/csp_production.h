@@ -2,6 +2,10 @@
 #define CSP_PRODUCTION_H
 
 #include "csp.h"
+#include "axis.h"
+
+/* Provisional software startup budget, NOT a safety-rated stop deadline. */
+#define CSP_STARTUP_REVIEW_BUDGET_MS 1000U
 
 /* Bench adapter. The application owns the physical clearance, drive enable,
  * session epoch and emergency-stop procedure. Software is not safety-rated. */
@@ -11,12 +15,15 @@ typedef struct {
     bool (*cancelled)(void *context);
     uint32_t heartbeat_timeout_ms;
     uint32_t clocks_per_ms;
+    /* Required only by PrepareAndRun; fresh, stationary drive observations. */
+    bool (*read_drive)(void *context, axis_t *axis, int32_t *position, int32_t *velocity);
 } csp_production_hooks_t;
 
 typedef struct {
     csp_desk_run_report_t run;
     bool started, clean_finished;
     uint8_t shutdown_attempted_mask, shutdown_enqueued_mask;
+    uint8_t initial_off_mask, enable_attempted_mask;
 } csp_production_report_t;
 
 /* Recognize exact 'csp x|z|xz ...' commands, including signed deltas. */
@@ -26,4 +33,9 @@ bool CspProduction_Healthy(uint8_t mask, uint32_t heartbeat_timeout_ms,
                            bool gate_required);
 csp_production_report_t CspProduction_Run(uint8_t mask,
     const csp_axis_plan_t plans[2], const csp_production_hooks_t *hooks);
+/* Own the complete command lifecycle from disabled drives. A refusal after
+ * any enable attempt requests shutdown of every attempted axis. No retry.
+ * The caller still owns independent physical safety and post-stop readback. */
+csp_production_report_t CspProduction_PrepareAndRun(uint8_t mask,
+    const int32_t delta[2], const csp_production_hooks_t *hooks);
 #endif
