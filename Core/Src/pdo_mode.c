@@ -65,14 +65,29 @@ static bool read32_eq(transaction_t *t, axis_t *a, uint16_t idx, uint8_t sub, ui
         !context_ok(t,a)) return set_diag(t,a,idx,sub,want,UINT32_MAX);
     return v==want || set_diag(t,a,idx,sub,want,v);
 }
-static bool csp_prerequisites(transaction_t *t, axis_t *a)
+static bool csp_prerequisites(transaction_t *t, axis_t *a,
+                              bool allow_period_update)
 {
     uint32_t supported=0U,sync_us=0U;
     if (!context_ok(t,a) || CANopen_ReadU32(a->node_id,0x6502U,0U,&supported,PDO_TIMEOUT_MS)!=HAL_OK ||
         (supported & (1UL<<7))==0U || !context_ok(t,a))
         return set_diag(t,a,0x6502U,0U,1UL<<7,supported);
-    /* Do not silently overwrite the drive's interpolation period. */
-    if (!read8_eq(t,a,0x60C2U,1U,10U) || !read8_eq(t,a,0x60C2U,2U,0xFDU)) return false;
+    /* Allow the known 1 ms configuration only during preflight.
+     * Final CSP verification must require 10 ms. */
+    uint8_t units = 0U;
+
+    if (!context_ok(t,a) ||
+        CANopen_ReadU8(a->node_id,0x60C2U,1U,
+                       &units,PDO_TIMEOUT_MS)!=HAL_OK ||
+        !context_ok(t,a))
+        return set_diag(t,a,0x60C2U,1U,10U,UINT32_MAX);
+
+    if (units != 10U &&
+        !(allow_period_update && units == 1U))
+        return set_diag(t,a,0x60C2U,1U,10U,units);
+
+    if (!read8_eq(t,a,0x60C2U,2U,0xFDU))
+        return false;
     if (CANopen_ReadU32(a->node_id,0x1006U,0U,&sync_us,PDO_TIMEOUT_MS)!=HAL_OK ||
         !context_ok(t,a) || (sync_us!=0U && sync_us!=10000U))
         return set_diag(t,a,0x1006U,0U,10000U,sync_us);
@@ -87,6 +102,36 @@ static bool csp_prerequisites(transaction_t *t, axis_t *a)
             if (!read32_eq(t,a,map[i],(uint8_t)(j+1U),mapping[i][j])) return false;
     }
     return true;
+}
+static bool configure_csp_period(transaction_t *t, axis_t *a)
+{
+    uint8_t units = 0U;
+
+    if (!disabled(t,a))
+        return false;
+
+    if (a->nmt_state != 0x7FU)
+        return set_diag(t,a,0U,0U,0x7FU,a->nmt_state);
+
+    if (!read8_eq(t,a,0x60C2U,2U,0xFDU))
+        return false;
+
+    if (!context_ok(t,a) ||
+        CANopen_ReadU8(a->node_id,0x60C2U,1U,
+                       &units,PDO_TIMEOUT_MS)!=HAL_OK ||
+        !context_ok(t,a))
+        return set_diag(t,a,0x60C2U,1U,10U,UINT32_MAX);
+
+    /* Reject unexpected interpolation configurations. */
+    if (units != 1U && units != 10U)
+        return set_diag(t,a,0x60C2U,1U,10U,units);
+
+    /* Already configured: no unnecessary write. */
+    if (units == 10U)
+        return true;
+
+    /* Configuration changes require separate bench validation. */
+    return set_diag(t,a,0x60C2U,1U,10U,units);
 }
 static bool transition(transaction_t *t, axis_t *a, uint8_t target)
 {
@@ -131,7 +176,7 @@ bool PdoMode_Verify(axis_t *x, axis_t *z, pdo_mode_t mode,
     d->stage=1U;
     for (unsigned i=0;i<2;i++) {
         if (!verify_types(&t,axes[i],mode)) return false;
-        if (mode==PDO_MODE_CSP && !csp_prerequisites(&t,axes[i])) return false;
+        if (mode==PDO_MODE_CSP && !csp_prerequisites(&t,axes[i],false)) return false;
     }
     if (!disabled(&t,x) || !disabled(&t,z)) return false;
     d->stage=0U; return true;
@@ -145,11 +190,22 @@ bool PdoMode_Configure(axis_t *x, axis_t *z, pdo_mode_t mode,
     d->stage=1U;
     for (unsigned i=0;i<2;i++) {
         if (!disabled(&t,axes[i]) || !read8_eq(&t,axes[i],0x1400U,2U,255U)) return false;
-        if (mode==PDO_MODE_CSP && !csp_prerequisites(&t,axes[i])) return false;
+        if (mode==PDO_MODE_CSP && !csp_prerequisites(&t,axes[i],true)) return false;
     }
     d->stage=2U;
     for (unsigned i=0;i<2;i++) if (!transition(&t,axes[i],0x7FU)) return false;
     d->stage=3U;
+    if (mode == PDO_MODE_CSP) {
+        for (unsigned i = 0U; i < 2U; i++) {
+            if (!configure_csp_period(&t,axes[i]))
+                return false;
+        }
+
+        for (unsigned i = 0U; i < 2U; i++) {
+            if (!csp_prerequisites(&t,axes[i],false))
+                return false;
+        }
+    }
     for (unsigned i=0;i<2;i++) {
         axis_t *a=axes[i]; uint8_t want=mode==PDO_MODE_PP ? 255U : 1U;
         /* RPDO1 is deliberately never written. */
