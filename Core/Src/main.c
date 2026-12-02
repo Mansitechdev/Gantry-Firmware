@@ -35,6 +35,7 @@
 #include "canopen_nmt.h"
 #include "pdo_mode.h"
 #include "timing_log.h"
+#include "csp_production.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -48,7 +49,14 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define FIRMWARE_BUILD_NAME "lab-wed"
+#define FIRMWARE_BUILD_NAME "lab-c12-prod-review"
+/* Review build: production commands stay locked until supervised safety review. */
+#ifndef CSP_PRODUCTION_ENABLE
+#define CSP_PRODUCTION_ENABLE 0
+#endif
+#if CSP_PRODUCTION_ENABLE != 0 && CSP_PRODUCTION_ENABLE != 1
+#error "CSP_PRODUCTION_ENABLE must be 0 or 1"
+#endif
 /* =========================================================
  * X2 NODE-ID CHANGE SAFETY
  *
@@ -110,6 +118,9 @@ static volatile uint32_t console_index = 0U;
 static volatile bool console_command_ready = false;
 static volatile bool console_overflow = false;
 static bool motion_armed = false;
+static volatile uint8_t csp_active_mask;
+static volatile bool csp_cancel_requested;
+static volatile bool console_skip_lf;
 static uint32_t last_logged_cycle = 0U;
 CAN_TxHeaderTypeDef TxHeader;
 CAN_RxHeaderTypeDef RxHeader;
@@ -1037,11 +1048,11 @@ static void Console_Status(void)
 {
     axis_t *axes[]={&axis_x,&axis_z}; char msg[256];
     const canopen_sync_state_t *sync=CANopen_SYNC_GetState();
-    snprintf(msg,sizeof(msg),"STATUS | build=%s armed=%u rx_drop=%lu SYNC=%s period=%lu cycles=%lu completed=%lu log_count=%lu tx_fault=%u pending=%u PDO=%s CSP=BLOCKED\r\n",
+    snprintf(msg,sizeof(msg),"STATUS | build=%s armed=%u rx_drop=%lu SYNC=%s period=%lu cycles=%lu completed=%lu log_count=%lu tx_fault=%u pending=%u PDO=%s CSP=%s\r\n",
         FIRMWARE_BUILD_NAME,(unsigned)motion_armed,(unsigned long)CAN_Driver_GetRxDroppedCount(),
         CANopen_SYNC_IsEnabled()?"ON":"OFF",(unsigned long)sync->period_ms,(unsigned long)sync->cycle_count,
         (unsigned long)sync->completed_cycle_count,(unsigned long)TimingLog_GetCount(),
-        (unsigned)CANopen_SYNC_HasTxFault(),(unsigned)sync->tx_pending,Console_PdoModeName()); Console_Print(msg);
+        (unsigned)CANopen_SYNC_HasTxFault(),(unsigned)sync->tx_pending,Console_PdoModeName(),CSP_PRODUCTION_ENABLE?"BENCH_ENABLED":"BLOCKED"); Console_Print(msg);
     if (CANopen_SYNC_IsEnabled() || sync->tx_pending) {
         /* Cached synchronous feedback only; avoid a long SDO dump. */
         uint32_t clocks=SystemCoreClock/1000U, now=DWT->CYCCNT;
@@ -1130,6 +1141,81 @@ static bool Console_SyncBothOff(void)
             !Console_HbFresh(a) || epoch!=boot_epoch) return false;
     }
     return true;
+}
+/* CSP production preflight is separate from the periodic transport: SDO
+ * reads are forbidden once the target-gated scheduler has started. */
+static bool Console_CspSession(void *context)
+{
+    const uint32_t *epoch=context;
+    return *epoch==boot_epoch && motion_armed && verified_pdo_mode==PDO_MODE_CSP;
+}
+static bool Console_CspCancelled(void *context)
+{
+    (void)context; return csp_cancel_requested;
+}
+static void Console_CspRun(uint8_t mask, const int32_t delta[2])
+{
+    if (!CSP_PRODUCTION_ENABLE) {
+        Console_Print("ERR CSP | production commands blocked in review build\r\n"); return;
+    }
+    csp_cancel_requested=false;
+    csp_active_mask=mask;
+    uint32_t epoch=boot_epoch;
+    axis_t *axes[]={&axis_x,&axis_z};
+    csp_axis_plan_t plans[2]={0};
+    if (!Console_CspSession(&epoch) || CANopen_SYNC_IsEnabled() ||
+        CANopen_SYNC_GetState()->tx_pending || CANopen_SYNC_GetState()->pending_target ||
+        CANopen_SYNC_HasTxFault()) goto refused;
+    for (unsigned i=0;i<2;++i) {
+        axis_t *a=axes[i]; int32_t pos=0,vel=0;
+        if (!Console_ReadDrive(a,&pos,&vel) || vel < -1 || vel > 1 ||
+            !Console_CspSession(&epoch)) goto refused;
+        if (!(mask & (1U<<i))) { if (!Console_PowerOff(a)) goto refused; continue; }
+        uint32_t target=0,min=0,max=0;
+        if (CANopen_ReadU32(a->node_id,0x607AU,0U,&target,200U)!=HAL_OK ||
+            CANopen_ReadU32(a->node_id,0x607DU,1U,&min,200U)!=HAL_OK ||
+            CANopen_ReadU32(a->node_id,0x607DU,2U,&max,200U)!=HAL_OK ||
+            (int32_t)target!=pos || a->csp_initial_target!=pos ||
+            (int32_t)min!=a->bench_min || (int32_t)max!=a->bench_max) goto refused;
+        plans[i]=(csp_axis_plan_t){pos,(int32_t)min,(int32_t)max,delta[i]};
+    }
+    CAN_Driver_ServiceRx();
+    csp_generator_t test;
+    if (!Console_CspSession(&epoch) ||
+        !CspProduction_Healthy(mask,CONSOLE_HEARTBEAT_TIMEOUT_MS,false) ||
+        !Csp_GeneratorInit(&test,mask,plans)) goto refused;
+    const csp_production_hooks_t hooks={.context=&epoch,.session_ok=Console_CspSession,
+        .cancelled=Console_CspCancelled,.heartbeat_timeout_ms=CONSOLE_HEARTBEAT_TIMEOUT_MS,
+        .clocks_per_ms=SystemCoreClock/1000U};
+    csp_production_report_t r=CspProduction_Run(mask,plans,&hooks);
+    csp_active_mask=0U;
+    motion_armed=false;
+    Motion_AuthDisable(&axis_x); Motion_AuthDisable(&axis_z);
+    /* Both requests have been attempted before any blocking readback. A
+     * successful enqueue does not prove a stop. Never retry automatically. */
+    uint8_t observed=0U;
+    for (unsigned i=0;i<2;++i) if (r.shutdown_attempted_mask & (1U<<i)) {
+        axis_t *a=axes[i]; int32_t p=0,v=0;
+        if ((r.shutdown_enqueued_mask & (1U<<i)) && Console_ReadDrive(a,&p,&v) &&
+            epoch==boot_epoch && Console_PowerOff(a) && v>=-1 && v<=1)
+            observed|=(uint8_t)(1U<<i);
+        else Motion_AuthFault(a);
+    }
+    if (r.run.reason!=CSP_CHECK_OK || observed!=mask) Console_InvalidatePdoState();
+    char msg[300];
+    snprintf(msg,sizeof(msg),"CSP RUN | result=%u reason=%u attempted=%lu accepted=%lu clean=%u max_ex=%lu max_ez=%lu max_diff=%lu x=%ld z=%ld final_mask=%u stop_attempt=%u stop_enqueue=%u off_observed=%u POWER_OFF_NOT_SAFETY_RATED\r\n",
+        (r.run.reason==CSP_CHECK_OK && r.clean_finished && observed==mask)?0U:1U,
+        (unsigned)r.run.reason,(unsigned long)r.run.attempted_cycles,(unsigned long)r.run.accepted_cycles,
+        (unsigned)r.clean_finished,(unsigned long)r.run.max_follow_error[0],
+        (unsigned long)r.run.max_follow_error[1],(unsigned long)r.run.max_axis_error_difference,
+        (long)r.run.final_position[0],(long)r.run.final_position[1],(unsigned)r.run.final_valid_mask,
+        (unsigned)r.shutdown_attempted_mask,(unsigned)r.shutdown_enqueued_mask,(unsigned)observed);
+    Console_Print(msg);
+    if (observed!=mask) Console_Print("ERR CSP STOP NOT VERIFIED | use supervised recovery; do not rearm\r\n");
+    return;
+refused:
+    csp_active_mask=0U;
+    Console_Print("ERR CSP PREFLIGHT | no cyclic targets sent; check actual drive power state\r\n");
 }
 void Console_HandleCommand(const char *cmd)
 {
@@ -1224,6 +1310,13 @@ void Console_HandleCommand(const char *cmd)
                 result=Motion_EnableAxis(a,1,a->drive_submode_0x3202,1000U);
             else Console_Print("ERR ENABLE | PP requires asynchronous RPDO1/RPDO2 type 255\r\n");
         }
+        else if (a && strcmp(action,"csp")==0) {
+            if (!CSP_PRODUCTION_ENABLE) Console_Print("ERR ENABLE CSP | blocked in review build\r\n");
+            else if (motion_armed && verified_pdo_mode==PDO_MODE_CSP && a->csp_pdo_verified &&
+                     Console_HbFresh(a) && Console_ReadDrive(a,&p,&v) && v>=-1 && v<=1 &&
+                     verified_pdo_mode==PDO_MODE_CSP && !CANopen_SYNC_HasTxFault())
+                result=Motion_EnableAxis(a,8,a->drive_submode_0x3202,1000U);
+        }
         snprintf(msg,sizeof(msg),"ENABLE | axis=%s result=%d mode=%d prepared=%u sw=0x%04X\r\n",axis_name,(int)result,a?a->current_mode:0,a?(unsigned)a->prepared:0U,a?a->statusword:0U); Console_Print(msg); return;
     }
     if (strcmp(cmd,"disarm")==0) {
@@ -1246,6 +1339,12 @@ void Console_HandleCommand(const char *cmd)
         axis_t *a=Console_Axis(axis_name); char msg[100];
         motion_result_t r=a?Motion_ClearFault(a):MOTION_RESULT_COMM_ERROR;
         snprintf(msg,sizeof(msg),"CLEAR | axis=%s result=%d\r\n",axis_name,(int)r); Console_Print(msg); return;
+    }
+    if (!strncmp(cmd,"csp ",4U) && strncmp(cmd,"csp inspect",11U)!=0) {
+        uint8_t mask=0; int32_t delta[2]={0};
+        if (CspProduction_Parse(cmd,&mask,delta)) Console_CspRun(mask,delta);
+        else Console_Print("ERR CSP | expected csp x|z|xz signed deltas within lab cap\r\n");
+        return;
     }
     /* CSP capability and timing inventory: SDO READS ONLY.  The existing
      * RPDO layout is not sufficient evidence that CSP is safe to enable.
@@ -1699,7 +1798,7 @@ void CAN_Driver_ServiceRx(void)
         axis_x.bench_window_valid=false; axis_z.bench_window_valid=false;
         axis_x.bench_reference_validated=false; axis_z.bench_reference_validated=false;
         Motion_AuthFault(&axis_x); Motion_AuthFault(&axis_z);
-        Console_Print("ERR RX DROP | DISARMED REFS INVALID; STOP NOT VERIFIED\r\n");
+        if (!csp_active_mask) Console_Print("ERR RX DROP | DISARMED REFS INVALID; STOP NOT VERIFIED\r\n");
     }
     while (budget-- && CAN_Driver_PopRxTimestamped(&f)) {
         if (f.header.IDE==CAN_ID_STD && f.header.RTR==CAN_RTR_DATA && f.header.DLC==1U &&
@@ -1715,7 +1814,7 @@ void CAN_Driver_ServiceRx(void)
                 a->latest_tpdo_ms=0; a->tpdo1_last_seen_ms=0; a->tpdo2_last_seen_ms=0;
                 a->tpdo1_rx_dwt=0; a->tpdo2_rx_dwt=0; a->tpdo1_valid=a->tpdo2_valid=false;
                 Motion_AuthDisable(&axis_x); Motion_AuthDisable(&axis_z);
-                Console_Print(i?"BOOT-UP Z | DISARMED REF_INVALID\r\n":"BOOT-UP X | DISARMED REF_INVALID\r\n");
+                if (!csp_active_mask) Console_Print(i?"BOOT-UP Z | DISARMED REF_INVALID\r\n":"BOOT-UP X | DISARMED REF_INVALID\r\n");
             }
         }
         CANopen_UpdateAxisFromTPDO1(&axis_x,&f.header,f.data,f.dwt_timestamp,f.rx_tick_ms);
@@ -1725,14 +1824,15 @@ void CAN_Driver_ServiceRx(void)
     }
     if (CANopen_SYNC_IsEnabled() && (!Console_HbFresh(&axis_x) || !Console_HbFresh(&axis_z) ||
         axis_x.nmt_state!=0x05U || axis_z.nmt_state!=0x05U ||
-        !Console_PowerOff(&axis_x) || !Console_PowerOff(&axis_z) || motion_armed)) {
+        (csp_active_mask ? !CspProduction_Healthy(csp_active_mask,CONSOLE_HEARTBEAT_TIMEOUT_MS,true) :
+          (!Console_PowerOff(&axis_x) || !Console_PowerOff(&axis_z) || motion_armed)))) {
         CANopen_SYNC_Stop(); Console_InvalidatePdoState();
         Motion_AuthFault(&axis_x); Motion_AuthFault(&axis_z);
-        Console_Print("ERR SYNC DIAGNOSTIC | state changed; scheduler stopped; STOP NOT VERIFIED\r\n");
+        if (!csp_active_mask) Console_Print("ERR SYNC DIAGNOSTIC | state changed; scheduler stopped; STOP NOT VERIFIED\r\n");
     }
     if (CANopen_SYNC_HasTxFault() && !sync_fault_reported) {
         sync_fault_reported=true; Console_InvalidatePdoState();
-        Console_Print("ERR SYNC FAULT | disarmed; inspect CAN and pending mailbox\r\n");
+        if (!csp_active_mask) Console_Print("ERR SYNC FAULT | disarmed; inspect CAN and pending mailbox\r\n");
     } else if (!CANopen_SYNC_HasTxFault()) sync_fault_reported=false;
     if (verified_pdo_mode==PDO_MODE_CSP &&
         (!Console_HbFresh(&axis_x) || !Console_HbFresh(&axis_z)))
@@ -1746,7 +1846,8 @@ void CAN_Driver_ServiceRx(void)
                 motion_armed=false; ++boot_epoch;
                 a->bench_window_valid=false; a->bench_reference_validated=false;
                 Motion_AuthFault(a); Motion_AuthDisable(axes[1U-i]);
-                Console_Print("ERR LINK/DRIVE | DISARMED; STOP NOT VERIFIED\r\n"); break;
+                if (!csp_active_mask) Console_Print("ERR LINK/DRIVE | DISARMED; STOP NOT VERIFIED\r\n");
+                break;
             }
         }
     }
@@ -1939,7 +2040,8 @@ int main(void)
       Error_Handler();
   }
 
-  Console_Print("BUILD | " FIRMWARE_BUILD_NAME " | PP + DISABLED-DRIVE SYNC DIAGNOSTIC | DISARMED | SYNC OFF | CSP BLOCKED\r\n");
+  Console_Print("BUILD | " FIRMWARE_BUILD_NAME " | PP + DISABLED-DRIVE SYNC DIAGNOSTIC | DISARMED | SYNC OFF\r\n");
+  Console_Print(CSP_PRODUCTION_ENABLE?"CSP BENCH COMMANDS ENABLED\r\n":"CSP BLOCKED | production review build\r\n");
   Console_Print("SUPERVISED BENCH ONLY | verify physical clearance; support Z before disable\r\n");
   /* USER CODE END 2 */
   /* Infinite loop */
@@ -2269,8 +2371,12 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     {
         char c = (char)console_rx_char;
 
-        if ((c == '\r') || (c == '\n'))
+        /* A CRLF terminator is one input event, not a cancellation. */
+        if (c=='\n' && console_skip_lf) console_skip_lf=false;
+        else if (csp_active_mask) { console_skip_lf=false; csp_cancel_requested=true; }
+        else if ((c == '\r') || (c == '\n'))
         {
+            console_skip_lf=(c=='\r');
             if ((console_index > 0U || console_overflow) &&
                 (!console_command_ready))
             {
@@ -2280,6 +2386,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         }
         else if (!console_command_ready && !console_overflow)
         {
+            console_skip_lf=false;
             if (console_index <
                 (sizeof(console_buffer) - 1U))
             {

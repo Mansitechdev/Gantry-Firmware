@@ -1,0 +1,182 @@
+/* Exercise the actual production adapter, held runner, deadline state machine,
+ * timing logger and gated transport together. The bus, HAL clock, axis state
+ * and shutdown enqueue are deterministic stubs, NOT physical drive evidence. */
+#include "csp_production.h"
+#include "canopen_sync.h"
+#include "can_driver.h"
+#include "canopen_pdo.h"
+#include "motion_control.h"
+#include "timing_log.h"
+#include <stdio.h>
+#include <string.h>
+#include <limits.h>
+
+axis_t axis_x,axis_z;
+static axis_t *const axes[]={&axis_x,&axis_z};
+static motion_auth_state_t auth[2];
+static bool armed, session, cancelled, order_ok;
+static uint8_t expected_mask, sent_targets, pending_bit, shutdown_mask, stop_failed_mask;
+static uint8_t suppress_tx_mask, suppress_feedback_mask, stale_feedback_mask;
+static uint32_t clock_us, next_timer, pending_mailbox, pending_since, feedback_due;
+static unsigned sync_sent, targets_sent, stop_attempts, feedback_count, pass, fail;
+static unsigned cancel_at_target, session_fail_at_sync;
+static int32_t target[2];
+static bool sync_pending;
+CAN_HandleTypeDef hcan1;
+DWT_Type mock_dwt;
+uint32_t test_completion_flags;
+
+static void verdict(const char *label,bool ok)
+{
+    printf("%s: %s\n",ok?"PASS":"FAIL",label); if(ok) ++pass; else ++fail;
+}
+uint32_t HAL_GetTick(void) { return clock_us/1000U; }
+uint32_t __get_PRIMASK(void) { return 0U; }
+void __disable_irq(void) {}
+void __set_PRIMASK(uint32_t p) { (void)p; }
+uint32_t HAL_CAN_GetError(CAN_HandleTypeDef *h) { return h->ErrorCode; }
+uint32_t HAL_CAN_GetTxMailboxesFreeLevel(CAN_HandleTypeDef *h)
+{ (void)h; return (pending_bit || sync_pending)?2U:3U; }
+HAL_StatusTypeDef HAL_CAN_AbortTxRequest(CAN_HandleTypeDef *h,uint32_t m)
+{ (void)h; (void)m; return HAL_OK; }
+
+bool Motion_IsSystemArmed(void) { return armed; }
+static unsigned idx(const axis_t *a) { return a==&axis_x?0U:1U; }
+bool Motion_IsPermitted(const axis_t *a)
+{ return armed && a->bench_window_valid && a->bench_reference_validated && auth[idx(a)]!=MOTION_AUTH_FAULT; }
+motion_auth_state_t Motion_GetAuthState(const axis_t *a) { return auth[idx(a)]; }
+void Motion_AuthFault(axis_t *a) { auth[idx(a)]=MOTION_AUTH_FAULT; a->prepared=false; a->safety_gate_ok=false; }
+void Motion_AuthDisable(axis_t *a) { if(auth[idx(a)]!=MOTION_AUTH_FAULT) auth[idx(a)]=MOTION_AUTH_DISABLED; a->prepared=false; a->safety_gate_ok=false; }
+
+static int32_t le32(const uint8_t *d)
+{ return (int32_t)((uint32_t)d[0]|((uint32_t)d[1]<<8)|((uint32_t)d[2]<<16)|((uint32_t)d[3]<<24)); }
+HAL_StatusTypeDef CAN_Driver_Transmit(CAN_HandleTypeDef *h,CAN_TxHeaderTypeDef *hdr,uint8_t *d,uint32_t *mb)
+{
+    (void)h;
+    if (!CANopen_SYNC_GateAllowsTx(hdr,d) || pending_bit || sync_pending) return HAL_ERROR;
+    *mb=CAN_TX_MAILBOX0; pending_mailbox=*mb; pending_since=clock_us;
+    if (hdr->StdId==0x80U) {
+        if (sent_targets!=expected_mask) order_ok=false;
+        sent_targets=0U; sync_pending=true; ++sync_sent;
+    } else {
+        uint8_t bit=hdr->StdId==0x301U?1U:hdr->StdId==0x303U?2U:0U;
+        uint8_t next=(expected_mask & 1U) && !(sent_targets & 1U)?1U:2U;
+        if (!bit || bit!=next || (sent_targets&bit) || !(expected_mask&bit)) order_ok=false;
+        pending_bit=bit; target[bit==1U?0U:1U]=le32(d); ++targets_sent;
+        if (cancel_at_target && targets_sent==cancel_at_target) cancelled=true;
+    }
+    return HAL_OK;
+}
+HAL_StatusTypeDef CANopen_SendRPDO1(uint16_t cob_id,uint16_t cw,int8_t mode,uint32_t sub)
+{
+    (void)sub;
+    if (CANopen_SYNC_IsEnabled() || cw!=0x0006U || mode!=8 ||
+        axis_x.safety_gate_ok || axis_z.safety_gate_ok) order_ok=false;
+    ++stop_attempts;
+    uint8_t bit=cob_id==0x201U?1U:2U;
+    shutdown_mask|=bit;
+    return (stop_failed_mask&bit)?HAL_ERROR:HAL_OK;
+}
+/* 100 us simulated bus service quantum. Confirm mailbox before a later
+ * SYNC; produce both feedback frames only after SYNC TXOK. */
+void CAN_Driver_ServiceRx(void)
+{
+    clock_us+=100U; mock_dwt.CYCCNT=clock_us;
+    if (pending_bit && !(pending_bit&suppress_tx_mask) && clock_us>pending_since) {
+        uint8_t bit=pending_bit; pending_bit=0U; sent_targets|=bit;
+        CANopen_SYNC_OnTxComplete(pending_mailbox);
+    }
+    if (sync_pending && clock_us>pending_since) {
+        sync_pending=false;
+        CANopen_SYNC_OnTxComplete(pending_mailbox);
+        feedback_due=clock_us+100U;
+    }
+    if (feedback_due && clock_us>=feedback_due) {
+        feedback_due=0U; ++feedback_count;
+        for (unsigned i=0;i<2;++i) if ((expected_mask&(1U<<i)) && !(suppress_feedback_mask&(1U<<i))) {
+            axis_t *a=axes[i]; a->actual_position=target[i];
+            a->tpdo1_valid=a->tpdo2_valid=true;
+            a->tpdo1_last_seen_ms=a->tpdo2_last_seen_ms=HAL_GetTick();
+            a->tpdo1_rx_dwt=a->tpdo2_rx_dwt=(stale_feedback_mask&(1U<<i))?clock_us-500U:clock_us;
+        }
+        if (session_fail_at_sync && sync_sent>=session_fail_at_sync) session=false;
+    }
+    if (clock_us>=next_timer) { next_timer+=1000U; CANopen_SYNC_TimerTick(); }
+    CANopen_SYNC_CheckTimeout();
+}
+static bool session_ok(void *ctx) { (void)ctx; return session; }
+static bool cancel(void *ctx) { (void)ctx; return cancelled; }
+static const csp_production_hooks_t hooks={.session_ok=session_ok,.cancelled=cancel,.heartbeat_timeout_ms=25000U,.clocks_per_ms=1000U};
+static const csp_axis_plan_t plans[2]={{157,57,247,3},{130,10,170,-3}};
+static void init(uint8_t mask)
+{
+    CANopen_SYNC_Init(); TimingLog_Init();
+    clock_us=1000U; mock_dwt.CYCCNT=clock_us; next_timer=2000U;
+    hcan1=(CAN_HandleTypeDef){.State=HAL_CAN_STATE_LISTENING};
+    test_completion_flags=0; expected_mask=mask; pending_bit=0; sent_targets=0;
+    pending_mailbox=pending_since=feedback_due=0; sync_pending=false;
+    stop_failed_mask=suppress_tx_mask=suppress_feedback_mask=stale_feedback_mask=shutdown_mask=0U;
+    targets_sent=sync_sent=feedback_count=stop_attempts=cancel_at_target=session_fail_at_sync=0U;
+    armed=session=order_ok=true; cancelled=false;
+    axis_x=(axis_t)AXIS_INIT(1U); axis_z=(axis_t)AXIS_INIT(3U);
+    for (unsigned i=0;i<2;++i) {
+        axis_t *a=axes[i]; bool active=mask&(1U<<i);
+        a->nmt_state=5U; a->heartbeat_last_seen_ms=1U; a->csp_pdo_verified=true;
+        a->statusword=active?0x8637U:0x0621U;
+        a->cia402_state=active?CIA402_STATE_OPERATION_ENABLED:CIA402_STATE_READY_TO_SWITCH_ON;
+        a->current_mode=a->requested_mode=active?8:1; a->prepared=active;
+        a->actual_position=a->csp_initial_target=plans[i].start;
+        a->bench_min=plans[i].minimum; a->bench_max=plans[i].maximum;
+        a->bench_window_valid=a->bench_reference_validated=active;
+        auth[i]=active?MOTION_AUTH_READY:MOTION_AUTH_DISABLED;
+        target[i]=a->actual_position;
+    }
+}
+static bool stopped(const csp_production_report_t *r,uint8_t mask)
+{
+    return !CANopen_SYNC_IsEnabled() && !axis_x.safety_gate_ok && !axis_z.safety_gate_ok &&
+        r->shutdown_attempted_mask==mask && shutdown_mask==mask && !TimingLog_IsRunning();
+}
+int main(void)
+{
+    uint8_t mask; int32_t delta[2];
+    verdict("C12 production parser accepts exact signed paired command",CspProduction_Parse("csp xz +3 -3",&mask,delta)&&mask==3&&delta[0]==3&&delta[1]==-3);
+    verdict("C12 production parser accepts single Z",CspProduction_Parse("csp z -250",&mask,delta)&&mask==2&&delta[0]==0&&delta[1]==-250);
+    verdict("C12 production parser rejects missing, extra, malformed and out-of-range values",
+        !CspProduction_Parse("csp xz 1",&mask,delta)&&!CspProduction_Parse("csp x 1 2",&mask,delta)&&
+        !CspProduction_Parse("csp xx 1",&mask,delta)&&!CspProduction_Parse("csp z 251",&mask,delta)&&
+        !CspProduction_Parse("csp x 999999999999999999999999",&mask,delta)&&!CspProduction_Parse("csp x 2junk",&mask,delta));
+    init(3); csp_production_report_t r=CspProduction_Run(3,plans,&hooks);
+    verdict("C12 actual paired adapter: ordered targets, 110 completed cycles, fresh feedback, exact endpoints",
+        r.run.reason==CSP_CHECK_OK&&r.started&&r.clean_finished&&r.run.attempted_cycles==110&&
+        r.run.accepted_cycles==110&&sync_sent==110&&targets_sent==220&&feedback_count==110&&order_ok&&
+        r.run.final_valid_mask==3&&r.run.final_position[0]==160&&r.run.final_position[1]==127);
+    verdict("C12 paired clean finish shuts down both axes without latching transport fault",
+        stopped(&r,3)&&r.shutdown_enqueued_mask==3&&!CANopen_SYNC_HasTxFault()&&auth[0]==MOTION_AUTH_DISABLED&&auth[1]==MOTION_AUTH_DISABLED);
+    const timing_log_entry_t *last=TimingLog_GetEntry(109);
+    verdict("C12 actual adapter records target-bearing timing log",TimingLog_GetCount()==110&&last&&last->cycle==110&&last->target_valid_mask==3&&last->x_target==160&&last->z_target==127);
+    init(2); r=CspProduction_Run(2,plans,&hooks);
+    verdict("C12 actual single-Z adapter leaves X out of target and shutdown masks",r.run.reason==CSP_CHECK_OK&&sync_sent==110&&targets_sent==110&&order_ok&&stopped(&r,2));
+    init(3); suppress_tx_mask=2; r=CspProduction_Run(3,plans,&hooks);
+    verdict("C12 missing Z TXOK aborts before any SYNC",r.run.reason==CSP_CHECK_TRANSPORT&&sync_sent==0&&targets_sent==2&&stopped(&r,3)&&r.run.abort_requested&&CANopen_SYNC_HasTxFault());
+    init(3); suppress_feedback_mask=2; r=CspProduction_Run(3,plans,&hooks);
+    verdict("C12 missing current Z feedback aborts after first SYNC without new targets",r.run.reason==CSP_CHECK_TRANSPORT&&sync_sent==1&&targets_sent==2&&stopped(&r,3)&&r.run.accepted_cycles==0);
+    init(3); stale_feedback_mask=1; r=CspProduction_Run(3,plans,&hooks);
+    verdict("C12 pre-SYNC cached timestamp rejected by actual adapter",r.run.reason==CSP_CHECK_TRANSPORT&&sync_sent==1&&targets_sent==2&&stopped(&r,3));
+    init(3); cancel_at_target=1; r=CspProduction_Run(3,plans,&hooks);
+    verdict("C12 cancellation inside exchange stops before further targets",r.run.reason==CSP_CHECK_CANCELLED&&targets_sent==1&&sync_sent==0&&stopped(&r,3)&&r.run.abort_requested);
+    init(3); session_fail_at_sync=1; r=CspProduction_Run(3,plans,&hooks);
+    verdict("C12 session change aborts before accepting feedback",r.run.reason==CSP_CHECK_TRANSPORT&&sync_sent==1&&r.run.accepted_cycles==0&&stopped(&r,3));
+    init(3); axis_z.current_mode=1; r=CspProduction_Run(3,plans,&hooks);
+    verdict("C12 invalid mode preflight sends no targets",!r.started&&r.run.reason==CSP_CHECK_INVALID&&targets_sent==0&&sync_sent==0);
+    init(1); axis_z.cia402_state=CIA402_STATE_OPERATION_ENABLED; axis_z.statusword=0x8637U; r=CspProduction_Run(1,plans,&hooks);
+    verdict("C12 powered unselected axis preflight refused",!r.started&&targets_sent==0&&sync_sent==0);
+    init(3); axis_x.csp_initial_target=156; r=CspProduction_Run(3,plans,&hooks);
+    verdict("C12 stale starting target preflight refused",!r.started&&targets_sent==0&&sync_sent==0);
+    init(3); suppress_feedback_mask=2; stop_failed_mask=1; r=CspProduction_Run(3,plans,&hooks);
+    verdict("C12 abort reports rejected X shutdown and still attempts Z",stopped(&r,3)&&r.shutdown_enqueued_mask==2&&stop_attempts==2&&auth[0]==MOTION_AUTH_FAULT&&auth[1]==MOTION_AUTH_FAULT&&order_ok);
+    init(3); stop_failed_mask=1; r=CspProduction_Run(3,plans,&hooks);
+    verdict("C12 clean transport but rejected shutdown is not overall success",r.clean_finished&&r.run.reason==CSP_CHECK_TRANSPORT&&stopped(&r,3)&&r.shutdown_enqueued_mask==2&&auth[0]==MOTION_AUTH_FAULT);
+    printf("CSP production adapter (simulated bus): %u passed, %u failed\n",pass,fail);
+    return fail?1:0;
+}

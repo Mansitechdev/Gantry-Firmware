@@ -122,7 +122,7 @@ static csp_desk_run_report_t run(uint8_t mask, const csp_axis_plan_t plans[2],
         if (t->cancelled(t->context)) { r.reason = CSP_CHECK_CANCELLED; break; }
         ++r.attempted_cycles;
         if (!t->exchange(t->context, mask, &point, f, &sync_ok)) {
-            r.reason = CSP_CHECK_TRANSPORT; break;
+            r.reason = t->cancelled(t->context) ? CSP_CHECK_CANCELLED : CSP_CHECK_TRANSPORT; break;
         }
         if (t->cancelled(t->context)) { r.reason = CSP_CHECK_CANCELLED; break; }
         /* Only current, valid feedback contributes to observed metrics. */
@@ -143,7 +143,9 @@ static csp_desk_run_report_t run(uint8_t mask, const csp_axis_plan_t plans[2],
             if (bounded>r.max_axis_error_difference) r.max_axis_error_difference=bounded;
         }
         if (Csp_CheckFeedback(&r.reason, &check, &point, f, limits, sync_ok) != CSP_CHECK_OK) break;
-        if (!t->record(t->context, mask, &point, f)) { r.reason = CSP_CHECK_LOG; break; }
+        if (!t->record(t->context, mask, &point, f)) {
+            r.reason = t->cancelled(t->context) ? CSP_CHECK_CANCELLED : CSP_CHECK_LOG; break;
+        }
         ++r.accepted_cycles;
     }
     if (r.reason != CSP_CHECK_OK) {
