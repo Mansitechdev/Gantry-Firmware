@@ -49,7 +49,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define FIRMWARE_BUILD_NAME "lab-c12-readiness-review"
+#define FIRMWARE_BUILD_NAME "lab-csp-p4-stop-review"
 /* Review build: production commands stay locked until supervised safety review. */
 #ifndef CSP_PRODUCTION_ENABLE
 #define CSP_PRODUCTION_ENABLE 0
@@ -1168,6 +1168,23 @@ static bool Console_CspReadDrive(void *context, axis_t *axis, int32_t *position,
     const uint32_t *epoch=context;
     return *epoch==boot_epoch && Console_ReadDrive(axis,position,velocity) && *epoch==boot_epoch;
 }
+/* Post-run session check deliberately does not require arming: motion is
+ * already inhibited. Observation cannot authorize or resend a shutdown. */
+static bool Console_CspStopSession(void *context)
+{
+    return *(const uint32_t *)context==boot_epoch && !motion_armed &&
+        !CANopen_SYNC_IsEnabled() && !CANopen_SYNC_GetState()->tx_pending &&
+        !CANopen_SYNC_GetState()->pending_target;
+}
+static bool Console_CspStopRead(void *context, axis_t *a, int32_t *p, int32_t *v)
+{
+    return Console_CspStopSession(context) && Console_HbFresh(a) &&
+        Console_ReadDrive(a,p,v) && Console_HbFresh(a) && Console_CspStopSession(context);
+}
+static void Console_CspStopPause(void *context)
+{
+    (void)context; HAL_Delay(10U); CAN_Driver_ServiceRx();
+}
 static void Console_CspRun(uint8_t mask, const int32_t delta[2])
 {
     if (!CSP_PRODUCTION_ENABLE) {
@@ -1183,7 +1200,6 @@ static void Console_CspRun(uint8_t mask, const int32_t delta[2])
     csp_starting=true;
     csp_active_mask=mask;
     uint32_t epoch=boot_epoch;
-    axis_t *axes[]={&axis_x,&axis_z};
     const csp_production_hooks_t hooks={.context=&epoch,.session_ok=Console_CspSession,
         .cancelled=Console_CspCancelled,.heartbeat_timeout_ms=CONSOLE_HEARTBEAT_TIMEOUT_MS,
         .clocks_per_ms=SystemCoreClock/1000U,.read_drive=Console_CspReadDrive};
@@ -1197,13 +1213,11 @@ static void Console_CspRun(uint8_t mask, const int32_t delta[2])
      * successful enqueue does not prove a stop. Never retry automatically.
      * Observe BOTH axes; a pre-existing, unowned powered axis is a refusal,
      * not authorization to remove its holding torque automatically. */
-    uint8_t observed=0U;
-    for (unsigned i=0;i<2;++i) {
-        axis_t *a=axes[i]; int32_t p=0,v=0;
-        if (Console_ReadDrive(a,&p,&v) && epoch==boot_epoch && Console_PowerOff(a) && v>=-1 && v<=1)
-            observed|=(uint8_t)(1U<<i);
-        else Motion_AuthFault(a);
-    }
+    csp_stop_observation_t stop=CspProduction_ObserveStop(&epoch,
+        Console_CspStopSession,Console_CspStopRead,Console_CspStopPause);
+    uint8_t observed=stop.observed_mask;
+    if (!(observed&1U)) Motion_AuthFault(&axis_x);
+    if (!(observed&2U)) Motion_AuthFault(&axis_z);
     const bool success=r.run.reason==CSP_CHECK_OK && r.clean_finished &&
         r.shutdown_enqueued_mask==mask && observed==3U;
     if (!success) Console_InvalidatePdoState();
@@ -1216,6 +1230,11 @@ static void Console_CspRun(uint8_t mask, const int32_t delta[2])
         (unsigned)r.initial_off_mask,(unsigned)r.enable_attempted_mask,
         (unsigned)r.shutdown_attempted_mask,(unsigned)r.shutdown_enqueued_mask,(unsigned)observed);
     Console_Print(msg);
+    snprintf(msg,sizeof(msg),"CSP STOP OBS | elapsed_ms=%lu reads=%u off=%u x_attempts=%lu z_attempts=%lu x_sw=%04X z_sw=%04X x_vel=%ld z_vel=%ld LAST_READ_ONLY\r\n",
+        (unsigned long)stop.elapsed_ms,(unsigned)stop.read_mask,(unsigned)observed,
+        (unsigned long)stop.attempts[0],(unsigned long)stop.attempts[1],
+        (unsigned)stop.statusword[0],(unsigned)stop.statusword[1],
+        (long)stop.velocity[0],(long)stop.velocity[1]); Console_Print(msg);
     if (observed!=3U || (r.shutdown_attempted_mask & ~r.shutdown_enqueued_mask)!=0U)
         Console_Print("ERR CSP STOP NOT VERIFIED | use supervised recovery; do not rearm\r\n");
     if (!r.started) Console_Print("ERR CSP START REFUSED | no cyclic targets sent; inspect stop and enable masks\r\n");

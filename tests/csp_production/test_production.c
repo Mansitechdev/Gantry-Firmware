@@ -199,6 +199,27 @@ static bool stopped(const csp_production_report_t *r,uint8_t mask)
     return !CANopen_SYNC_IsEnabled() && !axis_x.safety_gate_ok && !axis_z.safety_gate_ok &&
         r->shutdown_attempted_mask==mask && shutdown_mask==mask && !TimingLog_IsRunning();
 }
+static unsigned obs_round, obs_case;
+static bool obs_session(void *ctx) { (void)ctx; return !(obs_case==4U && obs_round>0U); }
+static void obs_pause(void *ctx) { (void)ctx; ++obs_round; clock_us+=10000U; }
+static bool obs_read(void *ctx, axis_t *a, int32_t *p, int32_t *v)
+{
+    (void)ctx; *p=a->actual_position; *v=0;
+    bool x=a==&axis_x;
+    if (obs_case==2U && x) return false;
+    if (obs_case==3U && x) *v=2;
+    bool off=!(x && ((obs_case==1U && obs_round<2U) || obs_case==5U || (obs_case==4U && obs_round==0U)));
+    if (obs_case==6U && !x && obs_round>0U) off=false;
+    if (obs_case==6U && x && obs_round==0U) off=false;
+    a->statusword=off?0x1621U:0x8637U;
+    a->cia402_state=off?CIA402_STATE_READY_TO_SWITCH_ON:CIA402_STATE_OPERATION_ENABLED;
+    return true;
+}
+static csp_stop_observation_t observe(unsigned scenario)
+{
+    init_disabled(1); obs_case=scenario; obs_round=0;
+    return CspProduction_ObserveStop(NULL,obs_session,obs_read,obs_pause);
+}
 int main(void)
 {
     uint8_t mask; int32_t delta[2];
@@ -293,6 +314,20 @@ int main(void)
     verdict("P1 startup refusal reports rejected shutdown and still attempts second axis",
         !r.started&&r.enable_attempted_mask==3U&&stopped(&r,3)&&
         r.shutdown_enqueued_mask==2U&&auth[0]==MOTION_AUTH_FAULT&&auth[1]==MOTION_AUTH_FAULT);
+    csp_stop_observation_t stop=observe(0);
+    verdict("P4 immediate both-off observation",stop.observed_mask==3U&&stop.attempts[0]==1U&&stop.attempts[1]==1U&&stop_attempts==0);
+    stop=observe(1);
+    verdict("P4 delayed X shutdown observed without resending",stop.observed_mask==3U&&stop.attempts[0]==3U&&stop.elapsed_ms==20U&&stop_attempts==0);
+    stop=observe(2);
+    verdict("P4 persistent read failure cannot confirm stop",stop.observed_mask!=3U&&stop.elapsed_ms>=990U&&stop_attempts==0);
+    stop=observe(3);
+    verdict("P4 nonstationary feedback cannot confirm stop",stop.observed_mask!=3U&&stop.velocity[0]==2&&stop_attempts==0);
+    stop=observe(4);
+    verdict("P4 session change invalidates observation",stop.observed_mask==0U&&stop_attempts==0);
+    stop=observe(5);
+    verdict("P4 persistent powered state cannot confirm stop",stop.observed_mask!=3U&&stop.statusword[0]==0x8637U&&stop_attempts==0);
+    stop=observe(6);
+    verdict("P4 earlier off sample not reused if other axis changes",stop.observed_mask!=3U&&stop_attempts==0);
     printf("CSP production adapter (simulated bus): %u passed, %u failed\n",pass,fail);
     return fail?1:0;
 }

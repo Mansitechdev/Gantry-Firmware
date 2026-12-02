@@ -38,4 +38,16 @@ csp_production_report_t CspProduction_Run(uint8_t mask,
  * The caller still owns independent physical safety and post-stop readback. */
 csp_production_report_t CspProduction_PrepareAndRun(uint8_t mask,
     const int32_t delta[2], const csp_production_hooks_t *hooks);
+/* Read-only shutdown observation; cooperative budget, not a safety deadline. */
+#define CSP_STOP_REVIEW_BUDGET_MS 1000U
+typedef struct {
+    uint8_t observed_mask, read_mask;
+    uint32_t elapsed_ms, attempts[2];
+    uint16_t statusword[2];
+    int32_t velocity[2];
+} csp_stop_observation_t;
+csp_stop_observation_t CspProduction_ObserveStop(void *context,
+    bool (*session_valid)(void *),
+    bool (*read)(void *, axis_t *, int32_t *, int32_t *),
+    void (*pause)(void *));
 #endif

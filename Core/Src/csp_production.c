@@ -59,6 +59,41 @@ static bool power_off(const axis_t *a)
          a->cia402_state==CIA402_STATE_READY_TO_SWITCH_ON);
 }
 
+csp_stop_observation_t CspProduction_ObserveStop(void *context,
+    bool (*session_valid)(void *),
+    bool (*read)(void *, axis_t *, int32_t *, int32_t *),
+    void (*pause)(void *))
+{
+    csp_stop_observation_t r={0};
+    uint32_t start=HAL_GetTick();
+    if (!session_valid || !read || !pause) return r;
+    /* Recheck BOTH axes on each pass. Never reuse an earlier off observation
+     * as the final proof. No motion or shutdown frames are sent here. */
+    for (unsigned round=0; round<100U; ++round) {
+        r.observed_mask=0U; r.read_mask=0U;
+        for (unsigned i=0;i<2;++i) {
+            if (!session_valid(context) || HAL_GetTick()-start>=CSP_STOP_REVIEW_BUDGET_MS) goto failed;
+            axis_t *a=axes[i]; int32_t p=0,v=0;
+            ++r.attempts[i];
+            if (read(context,a,&p,&v)) {
+                r.read_mask|=(uint8_t)(1U<<i);
+                r.statusword[i]=a->statusword; r.velocity[i]=v;
+                if (power_off(a) && v>=-1 && v<=1 && a->nmt_state==5U)
+                    r.observed_mask|=(uint8_t)(1U<<i);
+            }
+        }
+        if (!session_valid(context) || HAL_GetTick()-start>=CSP_STOP_REVIEW_BUDGET_MS) goto failed;
+        if (r.observed_mask==3U) break;
+        pause(context);
+    }
+    r.elapsed_ms=HAL_GetTick()-start;
+    return r;
+failed:
+    r.observed_mask=0U;
+    r.elapsed_ms=HAL_GetTick()-start;
+    return r;
+}
+
 bool CspProduction_Healthy(uint8_t mask, uint32_t hb_timeout, bool gate_required)
 {
     if (!mask || (mask & ~3U) || !hb_timeout || !Motion_IsSystemArmed() ||
