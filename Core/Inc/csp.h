@@ -81,9 +81,16 @@ typedef struct {
     csp_check_t reason;
     uint32_t attempted_cycles, accepted_cycles;
     bool abort_requested;
+    uint32_t max_follow_error[2], max_axis_error_difference;
+    int32_t final_position[2];
+    uint8_t final_valid_mask;
 } csp_desk_run_report_t;
 /* Success means all trajectory samples accepted, NOT physical completion. */
 csp_desk_run_report_t Csp_RunDesk(uint8_t mask, const csp_axis_plan_t plans[2],
                                  const csp_feedback_limits_t *limits,
                                  const csp_desk_transport_t *transport);
+/* Offline runner with 50 start and 50 endpoint hold cycles. No CAN adapter. */
+csp_desk_run_report_t Csp_RunHeldDesk(uint8_t mask, const csp_axis_plan_t plans[2],
+                                     const csp_feedback_limits_t *limits,
+                                     const csp_desk_transport_t *transport);
 #endif

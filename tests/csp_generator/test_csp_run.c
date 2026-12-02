@@ -9,6 +9,7 @@ typedef struct {
     unsigned exchanges, records, aborts, cancel_calls;
     int32_t last[2];
     csp_check_t reason;
+    bool held;
 } simulation_t;
 static bool cancelled(void *ctx) {
     simulation_t *s=ctx; ++s->cancel_calls;
@@ -19,6 +20,10 @@ static bool exchange(void *ctx, uint8_t mask, const csp_point_t *p,
                      csp_feedback_t f[2], bool *sync_ok) {
     simulation_t *s=ctx; ++s->exchanges;
     assert(p->cycle==s->exchanges);
+    if (s->held) {
+        if (p->cycle<=50U) assert(p->target[0]==0 && p->target[1]==0);
+        if (p->cycle>=60U) assert(p->target[0]==3 && p->target[1]==-3);
+    }
     *sync_ok=true;
     for (unsigned i=0;i<2;++i) if (mask & (1U<<i)) {
         f[i]=(csp_feedback_t){p->cycle,1U,p->target[i],true,true};
@@ -79,6 +84,18 @@ int main(void) {
     assert(Csp_RunDesk(3,p,&limits,&t).reason==CSP_CHECK_INVALID);
     assert(s.exchanges==0 && s.aborts==0);
     puts("PASS: invalid trajectory sends nothing");
-    puts("CSP desk execution: 11 passed, 0 failed");
+    s=(simulation_t){.held=true};
+    csp_axis_plan_t held[2]={{0,-20,20,3},{0,-20,20,-3}};
+    csp_desk_run_report_t r=Csp_RunHeldDesk(3,held,&limits,&t);
+    assert(r.reason==CSP_CHECK_OK && r.attempted_cycles==110U && r.accepted_cycles==110U);
+    assert(r.final_valid_mask==3U && r.final_position[0]==3 && r.final_position[1]==-3);
+    assert(r.max_follow_error[0]==0 && r.max_follow_error[1]==0 && r.max_axis_error_difference==0);
+    puts("PASS: held runner 50 start + 10 ramp + 50 end cycles, exact feedback");
+    s=(simulation_t){.held=true,.scenario=LAG};
+    r=Csp_RunHeldDesk(3,held,&limits,&t);
+    assert(r.reason==CSP_CHECK_FOLLOWING && r.attempted_cycles==3U && r.accepted_cycles==2U);
+    assert(r.max_follow_error[0]==4U && r.max_axis_error_difference==4U && s.aborts==1U);
+    puts("PASS: held runner aborts during start hold and reports violating error");
+    puts("CSP desk execution: 13 passed, 0 failed");
     return 0;
 }

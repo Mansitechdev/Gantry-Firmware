@@ -56,6 +56,7 @@ typedef struct
     int32_t bench_max;
     bool config_write_active; /* true only during a checked SDO transaction */
     bool fault_reset_active;  /* true only during the explicit clear sequence */
+    bool csp_pdo_verified; /* Published only after a successful paired transaction. */
     bool prepared;
     int8_t requested_mode;
 } axis_t;

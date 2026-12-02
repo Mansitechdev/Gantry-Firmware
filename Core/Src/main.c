@@ -965,6 +965,11 @@ static bool Motion_CalculateBoundedTarget(
 static uint32_t boot_count[2];
 static uint32_t boot_epoch;
 static pdo_mode_t verified_pdo_mode=PDO_MODE_UNKNOWN;
+static void Console_SetVerifiedPdoMode(pdo_mode_t mode)
+{
+    verified_pdo_mode=mode;
+    axis_x.csp_pdo_verified=axis_z.csp_pdo_verified=(mode==PDO_MODE_CSP);
+}
 static uint32_t Console_SessionEpoch(void) { return boot_epoch; }
 static const char *Console_PdoModeName(void)
 {
@@ -1086,7 +1091,7 @@ failed:
 }
 static void Console_InvalidatePdoState(void)
 {
-    verified_pdo_mode=PDO_MODE_UNKNOWN;
+    Console_SetVerifiedPdoMode(PDO_MODE_UNKNOWN);
     motion_armed=false;
     axis_x.bench_window_valid=axis_z.bench_window_valid=false;
     axis_x.bench_reference_validated=axis_z.bench_reference_validated=false;
@@ -1108,7 +1113,7 @@ static void Console_PdoMode(pdo_mode_t requested)
     }
     Console_InvalidatePdoState();
     bool ok=PdoMode_Configure(&axis_x,&axis_z,requested,Console_SessionEpoch,&d);
-    if (ok) verified_pdo_mode=requested;
+    if (ok) Console_SetVerifiedPdoMode(requested);
     if (!ok && d.may_have_changed) { Motion_AuthFault(&axis_x); Motion_AuthFault(&axis_z); }
     Console_PdoDiagnostic("PDO MODE",ok,&d);
     if (!ok && d.may_have_changed) Console_Print("ERR PDO PARTIAL | inspect both drives; no automatic rollback; references invalid\r\n");
@@ -1190,7 +1195,7 @@ void Console_HandleCommand(const char *cmd)
         if (!pre && strcmp(action,"start")!=0) { Console_Print("ERR NMT action\r\n"); return; }
         axis_t *one=Console_Axis(axis_name); bool all=strcmp(axis_name,"all")==0;
         if ((!one && !all) || motion_armed) { Console_Print("ERR NMT | disarm first; x/z/all only\r\n"); return; }
-        verified_pdo_mode=PDO_MODE_UNKNOWN;
+        Console_SetVerifiedPdoMode(PDO_MODE_UNKNOWN);
         axis_t *axes[]={&axis_x,&axis_z};
         for (unsigned i=0;i<2;i++) if (all || axes[i]==one) {
             axis_t *a=axes[i]; int32_t p=0,v=0; char msg[100];
@@ -1690,7 +1695,7 @@ void CAN_Driver_ServiceRx(void)
     uint32_t drops=CAN_Driver_GetRxDroppedCount();
     if (drops!=last_drops) {
         last_drops=drops; motion_armed=false; ++boot_epoch;
-        CANopen_SYNC_Stop(); verified_pdo_mode=PDO_MODE_UNKNOWN;
+        CANopen_SYNC_Stop(); Console_SetVerifiedPdoMode(PDO_MODE_UNKNOWN);
         axis_x.bench_window_valid=false; axis_z.bench_window_valid=false;
         axis_x.bench_reference_validated=false; axis_z.bench_reference_validated=false;
         Motion_AuthFault(&axis_x); Motion_AuthFault(&axis_z);
@@ -1701,9 +1706,10 @@ void CAN_Driver_ServiceRx(void)
             (f.header.StdId==0x701U || f.header.StdId==0x703U)) {
             unsigned i=f.header.StdId==0x701U?0U:1U; axis_t *a=i?&axis_z:&axis_x;
             a->heartbeat_last_seen_ms=f.rx_tick_ms; a->nmt_state=f.data[0];
+            if (f.data[0]!=0x05U) Console_SetVerifiedPdoMode(PDO_MODE_UNKNOWN);
             if (f.data[0]==0U) {
                 ++boot_count[i]; ++boot_epoch; motion_armed=false;
-                CANopen_SYNC_Stop(); verified_pdo_mode=PDO_MODE_UNKNOWN;
+                CANopen_SYNC_Stop(); Console_SetVerifiedPdoMode(PDO_MODE_UNKNOWN);
                 a->homed=false; a->bench_reference_validated=false; a->bench_window_valid=false;
                 a->current_mode=0; a->statusword=0; a->cia402_state=CIA402_STATE_UNKNOWN;
                 a->latest_tpdo_ms=0; a->tpdo1_last_seen_ms=0; a->tpdo2_last_seen_ms=0;
@@ -1728,6 +1734,9 @@ void CAN_Driver_ServiceRx(void)
         sync_fault_reported=true; Console_InvalidatePdoState();
         Console_Print("ERR SYNC FAULT | disarmed; inspect CAN and pending mailbox\r\n");
     } else if (!CANopen_SYNC_HasTxFault()) sync_fault_reported=false;
+    if (verified_pdo_mode==PDO_MODE_CSP &&
+        (!Console_HbFresh(&axis_x) || !Console_HbFresh(&axis_z)))
+        Console_SetVerifiedPdoMode(PDO_MODE_UNKNOWN);
     if (motion_armed) {
         axis_t *axes[]={&axis_x,&axis_z};
         for (unsigned i=0;i<2;i++) {

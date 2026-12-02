@@ -92,9 +92,9 @@ csp_check_t Csp_CheckFeedback(csp_check_t *latch,
     return CSP_CHECK_OK;
 }
 
-csp_desk_run_report_t Csp_RunDesk(uint8_t mask, const csp_axis_plan_t plans[2],
+static csp_desk_run_report_t run(uint8_t mask, const csp_axis_plan_t plans[2],
                                  const csp_feedback_limits_t *limits,
-                                 const csp_desk_transport_t *t)
+                                 const csp_desk_transport_t *t, uint32_t hold)
 {
     csp_desk_run_report_t r = { .reason = CSP_CHECK_INVALID };
     csp_generator_t g;
@@ -102,8 +102,21 @@ csp_desk_run_report_t Csp_RunDesk(uint8_t mask, const csp_axis_plan_t plans[2],
         t->record == NULL || t->abort == NULL || limits == NULL ||
         limits->max_age_ms == 0U || !Csp_GeneratorInit(&g, mask, plans)) return r;
     r.reason = CSP_CHECK_OK;
-    csp_point_t point;
-    while (Csp_GeneratorNext(&g, &point)) {
+    const uint32_t total=g.cycles+2U*hold;
+    csp_generator_t check=g;
+    check.cycles=total;
+    for (uint32_t cycle=1U; cycle<=total; ++cycle) {
+        csp_point_t point={0};
+        if (cycle>hold && cycle<=hold+g.cycles) {
+            if (!Csp_GeneratorNext(&g,&point)) { r.reason=CSP_CHECK_INVALID; break; }
+        } else {
+            for (unsigned i=0;i<2;++i) if (mask & (1U<<i)) {
+                point.target[i]=g.axis[i].start+(cycle<=hold?0:g.axis[i].delta);
+                point.position_tenths[i]=(int64_t)point.target[i]*CSP_SCALE;
+            }
+        }
+        point.cycle=cycle;
+        check.next_cycle=cycle+1U;
         csp_feedback_t f[2] = {0};
         bool sync_ok = false;
         if (t->cancelled(t->context)) { r.reason = CSP_CHECK_CANCELLED; break; }
@@ -112,7 +125,24 @@ csp_desk_run_report_t Csp_RunDesk(uint8_t mask, const csp_axis_plan_t plans[2],
             r.reason = CSP_CHECK_TRANSPORT; break;
         }
         if (t->cancelled(t->context)) { r.reason = CSP_CHECK_CANCELLED; break; }
-        if (Csp_CheckFeedback(&r.reason, &g, &point, f, limits, sync_ok) != CSP_CHECK_OK) break;
+        /* Only current, valid feedback contributes to observed metrics. */
+        int64_t error[2]={0,0};
+        uint8_t valid=0U;
+        for (unsigned i=0;i<2;++i) if ((mask & (1U<<i)) && sync_ok &&
+            f[i].valid && f[i].cycle==point.cycle && f[i].age_ms<=limits->max_age_ms) {
+            valid|=(uint8_t)(1U<<i);
+            r.final_position[i]=f[i].position;
+            error[i]=(int64_t)point.target[i]-f[i].position;
+            uint32_t m=(uint32_t)magnitude(error[i]);
+            if (m>r.max_follow_error[i]) r.max_follow_error[i]=m;
+        }
+        r.final_valid_mask=valid;
+        if (valid==3U) {
+            uint64_t m=magnitude(error[0]-error[1]);
+            uint32_t bounded=m>UINT32_MAX?UINT32_MAX:(uint32_t)m;
+            if (bounded>r.max_axis_error_difference) r.max_axis_error_difference=bounded;
+        }
+        if (Csp_CheckFeedback(&r.reason, &check, &point, f, limits, sync_ok) != CSP_CHECK_OK) break;
         if (!t->record(t->context, mask, &point, f)) { r.reason = CSP_CHECK_LOG; break; }
         ++r.accepted_cycles;
     }
@@ -121,4 +151,17 @@ csp_desk_run_report_t Csp_RunDesk(uint8_t mask, const csp_axis_plan_t plans[2],
         t->abort(t->context, mask, r.reason);
     }
     return r;
+}
+
+csp_desk_run_report_t Csp_RunDesk(uint8_t mask, const csp_axis_plan_t plans[2],
+                                 const csp_feedback_limits_t *limits,
+                                 const csp_desk_transport_t *t)
+{
+    return run(mask,plans,limits,t,0U);
+}
+csp_desk_run_report_t Csp_RunHeldDesk(uint8_t mask, const csp_axis_plan_t plans[2],
+                                     const csp_feedback_limits_t *limits,
+                                     const csp_desk_transport_t *t)
+{
+    return run(mask,plans,limits,t,50U);
 }
