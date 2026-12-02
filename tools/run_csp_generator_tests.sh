@@ -12,3 +12,6 @@ cc -std=c11 -Wall -Wextra -Werror -Wundef -DMOTION_LAB_MAX_DELTA=250 \
 cc -std=c11 -Wall -Wextra -Werror -Wundef -ICore/Inc \
    Core/Src/timing_log.c tests/timing_log/test_timing_log.c -o "$work/timing_log"
 "$work/timing_log"
+cc -std=c11 -Wall -Wextra -Werror -Wundef -ICore/Inc \
+   Core/Src/csp_exchange.c tests/csp_generator/test_csp_exchange.c -o "$work/csp_exchange"
+"$work/csp_exchange"
