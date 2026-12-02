@@ -172,10 +172,10 @@ int main(void) {
     period[1]=1;
     fail_write=true;
     verdict("F1 failed period write prevents PDO transition",
-    		!config(PDO_MODE_CSP,&d) &&
-    		writes==1 &&
-    		nmts==2 &&
-    		d.may_have_changed &&
+            !config(PDO_MODE_CSP,&d) &&
+            writes==1 &&
+            nmts==2 &&
+            d.may_have_changed &&
         types[0][1]==255 &&
         types[1][1]==255 &&
         !axis_x.config_write_active &&
@@ -186,10 +186,10 @@ int main(void) {
     period[1]=1;
     mismatch_write=true;
     verdict("F1 period mismatch prevents PDO transition",
-    		!config(PDO_MODE_CSP,&d) &&
-    		writes==1 &&
-    		nmts==2 &&
-    		types[0][1]==255 &&
+            !config(PDO_MODE_CSP,&d) &&
+            writes==1 &&
+            nmts==2 &&
+            types[0][1]==255 &&
         types[1][1]==255 &&
         !axis_x.config_write_active &&
         !axis_z.config_write_active);
@@ -199,10 +199,10 @@ int main(void) {
     period[1]=1;
     reboot_write=true;
     verdict("F1 period transaction rejects session change",
-    		!config(PDO_MODE_CSP,&d) &&
-    		writes==1 &&
-    		nmts==2 &&
-    		types[0][1]==255 &&
+            !config(PDO_MODE_CSP,&d) &&
+            writes==1 &&
+            nmts==2 &&
+            types[0][1]==255 &&
         types[1][1]==255 &&
         !axis_x.config_write_active &&
         !axis_z.config_write_active);
