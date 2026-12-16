@@ -123,7 +123,7 @@ static bool configure_csp_period(transaction_t *t, axis_t *a)
         CANopen_ReadU8(a->node_id,0x60C2U,1U,
                        &units,PDO_TIMEOUT_MS)!=HAL_OK ||
         !context_ok(t,a))
-        return set_diag(t,a,0x60C2U,1U,10U,UINT32_MAX);
+        return set_diag(t,a,0x60C2U,1U,CSP_CYCLE_PERIOD_MS,UINT32_MAX);
 
     /* Already configured for the selected period: no write. */
     if (units == CSP_CYCLE_PERIOD_MS)
