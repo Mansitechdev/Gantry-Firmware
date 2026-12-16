@@ -10,9 +10,29 @@
 #define CANOPEN_SYNC_COB_ID        0x080U
 
 
+/* First latched scheduler fault, diagnostic only. Numeric IDs are stable. */
+typedef enum {
+    SYNC_DIAG_NONE=0,
+    SYNC_DIAG_TARGET_SUBMIT=1,
+    SYNC_DIAG_STOP_REQUEST=2,
+    SYNC_DIAG_DEADLINE_SYNC_PENDING=3,
+    SYNC_DIAG_DEADLINE_TARGET_PENDING=4,
+    SYNC_DIAG_DEADLINE_TARGET_MISSING=5,
+    SYNC_DIAG_DEADLINE_CONTROLLER_BUSY=6,
+    SYNC_DIAG_SYNC_SUBMIT=7,
+    SYNC_DIAG_TARGET_ABORT=8,
+    SYNC_DIAG_SYNC_ABORT=9,
+    SYNC_DIAG_TARGET_CAN_ERROR=10,
+    SYNC_DIAG_BUS_OFF=11,
+    SYNC_DIAG_INVALID_MAILBOX=12,
+    SYNC_DIAG_SYNC_CAN_ERROR=13,
+    SYNC_DIAG_SYNC_TIMEOUT=14
+} sync_diag_t;
+
 typedef struct
 {
     volatile bool enabled;
+    volatile sync_diag_t fault_detail;
 
     volatile uint32_t period_ms;
     volatile uint32_t timer_ticks;

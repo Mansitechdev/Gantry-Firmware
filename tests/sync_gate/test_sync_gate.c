@@ -64,7 +64,11 @@ int main(void) {
     verdict("reset refuses pending target",CANopen_SYNC_ResetFault()==HAL_BUSY);
     CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
     verdict("late completion cannot clear fault or confirm",s->confirmed_targets==0 && CANopen_SYNC_HasTxFault() && !s->pending_target);
+    verdict("Fault detail survives late target completion and stop",s->fault_detail==SYNC_DIAG_DEADLINE_TARGET_PENDING);
+    CANopen_SYNC_Stop();
+    verdict("Stop cannot overwrite first scheduler fault",s->fault_detail==SYNC_DIAG_DEADLINE_TARGET_PENDING);
     verdict("explicit reset only after ownership released",CANopen_SYNC_ResetFault()==HAL_OK);
+    verdict("Explicit verified reset clears diagnostic latch",s->fault_detail==SYNC_DIAG_NONE);
     init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnTxAbort(CAN_TX_MAILBOX0); tick(CSP_CYCLE_PERIOD_MS);
     verdict("target abort suppresses SYNC",sync_sent==0 && CANopen_SYNC_HasTxFault() && !s->pending_target);
     init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnCanError(HAL_CAN_ERROR_TX_TERR0); tick(CSP_CYCLE_PERIOD_MS);
@@ -103,5 +107,19 @@ int main(void) {
     tick(2U * CSP_CYCLE_PERIOD_MS); verdict("C12 no further SYNC after clean finish",sync_sent==1);
     init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_Stop();
     verdict("C12 abort remains latched and cannot clean finish",CANopen_SYNC_HasTxFault() && CANopen_SYNC_FinishTargetGated()==HAL_BUSY);
+    init(); CANopen_SYNC_StartTargetGated(3); tick(CSP_CYCLE_PERIOD_MS);
+    verdict("Diagnostic missing confirmations",s->fault_detail==SYNC_DIAG_DEADLINE_TARGET_MISSING);
+    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30);
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0); test_completion_flags=CAN_FLAG_RQCP0; tick(CSP_CYCLE_PERIOD_MS);
+    verdict("Diagnostic controller busy despite confirmations",s->fault_detail==SYNC_DIAG_DEADLINE_CONTROLLER_BUSY);
+    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30);
+    CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0); tick(CSP_CYCLE_PERIOD_MS); tick(CSP_CYCLE_PERIOD_MS);
+    verdict("Diagnostic outstanding SYNC",s->fault_detail==SYNC_DIAG_DEADLINE_SYNC_PENDING);
+    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30);
+    CANopen_SYNC_OnCanError(HAL_CAN_ERROR_BOF);
+    verdict("Diagnostic bus off",s->fault_detail==SYNC_DIAG_BUS_OFF);
+    init(); CANopen_SYNC_StartTargetGated(1); fail_enqueue=true;
+    (void)CANopen_SYNC_QueueTarget(1,0,30);
+    verdict("Diagnostic target enqueue failure",s->fault_detail==SYNC_DIAG_TARGET_SUBMIT);
     printf("\nSYNC gate Results: %u passed, %u failed\n",passed,failed); return failed?1:0;
 }

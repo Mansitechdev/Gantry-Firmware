@@ -26,7 +26,7 @@ static uint8_t expected_mask, sent_targets, pending_bit, shutdown_mask, stop_fai
 static uint8_t suppress_tx_mask, suppress_feedback_mask, stale_feedback_mask;
 static uint32_t clock_us, next_timer, pending_mailbox, pending_since, feedback_due;
 static unsigned sync_sent, targets_sent, stop_attempts, feedback_count, pass, fail;
-static unsigned cancel_at_target, session_fail_at_sync;
+static unsigned cancel_at_target, session_fail_at_sync, suppress_z_after_feedback;
 static int32_t target[2];
 static bool sync_pending;
 static uint8_t enable_mask, fail_enable_mask, cancel_enable_mask, drift_enable_mask, stale_target_mask;
@@ -150,6 +150,7 @@ void CAN_Driver_ServiceRx(void)
             a->tpdo1_rx_dwt=a->tpdo2_rx_dwt=(stale_feedback_mask&(1U<<i))?clock_us-500U:clock_us;
         }
         if (session_fail_at_sync && sync_sent>=session_fail_at_sync) session=false;
+        if (suppress_z_after_feedback && feedback_count>=suppress_z_after_feedback) suppress_tx_mask=2U;
     }
     if (clock_us>=next_timer) { next_timer+=1000U; CANopen_SYNC_TimerTick(); }
     CANopen_SYNC_CheckTimeout();
@@ -172,6 +173,7 @@ static void init(uint8_t mask)
     pending_mailbox=pending_since=feedback_due=0; sync_pending=false;
     stop_failed_mask=suppress_tx_mask=suppress_feedback_mask=stale_feedback_mask=shutdown_mask=0U;
     targets_sent=sync_sent=feedback_count=stop_attempts=cancel_at_target=session_fail_at_sync=0U;
+    suppress_z_after_feedback=0U;
     armed=session=order_ok=true; cancelled=false;
     enable_mask=fail_enable_mask=cancel_enable_mask=drift_enable_mask=stale_target_mask=0U;
     fresh_read_mask=fail_read_mask=0U; enable_calls=0U; enable_delay_us=0U;
@@ -266,6 +268,34 @@ int main(void)
     verdict("C12 abort reports rejected X shutdown and still attempts Z",stopped(&r,3)&&r.shutdown_enqueued_mask==2&&stop_attempts==2&&auth[0]==MOTION_AUTH_FAULT&&auth[1]==MOTION_AUTH_FAULT&&order_ok);
     init(3); stop_failed_mask=1; r=CspProduction_Run(3,plans,&hooks);
     verdict("C12 clean transport but rejected shutdown is not overall success",r.clean_finished&&r.run.reason==CSP_CHECK_TRANSPORT&&stopped(&r,3)&&r.shutdown_enqueued_mask==2&&auth[0]==MOTION_AUTH_FAULT);
+    /* Inject a second-cycle failure: never classify the historical hardware
+     * cause from a simulation. This verifies the actual diagnostic path. */
+    init(3); suppress_z_after_feedback=1U; r=CspProduction_Run(3,plans,&hooks);
+    verdict("Diagnostic identifies second-cycle target failure without retry",
+        r.run.reason==CSP_CHECK_TRANSPORT && r.run.accepted_cycles==1U &&
+        r.run.attempted_cycles==2U && r.detail_cycle==2U &&
+        stopped(&r,3) &&
+#if CSP_CYCLE_PERIOD_MS == 10U
+        r.detail==CSP_DIAG_TARGET_DEADLINE && r.detail_axis==2U && r.sync_fault==SYNC_DIAG_NONE
+#else
+        r.detail==CSP_DIAG_CACHED_HEALTH && r.sync_fault==SYNC_DIAG_DEADLINE_TARGET_PENDING
+#endif
+    );
+    init(3); suppress_feedback_mask=2U; r=CspProduction_Run(3,plans,&hooks);
+    verdict("Diagnostic distinguishes missing feedback from pending target",
+        r.run.reason==CSP_CHECK_TRANSPORT && r.detail_cycle==1U &&
+#if CSP_CYCLE_PERIOD_MS == 10U
+        r.detail==CSP_DIAG_FEEDBACK_DEADLINE && r.sync_fault==SYNC_DIAG_NONE
+#else
+        r.detail==CSP_DIAG_CACHED_HEALTH && r.sync_fault==SYNC_DIAG_DEADLINE_TARGET_MISSING
+#endif
+    );
+    init(3); session_fail_at_sync=1; r=CspProduction_Run(3,plans,&hooks);
+    verdict("Diagnostic records original session failure before shutdown",
+        r.detail==CSP_DIAG_SESSION && r.detail_cycle==1U &&
+        r.sync_fault==SYNC_DIAG_NONE && stopped(&r,3));
+    init(3); r=CspProduction_Run(3,plans,&hooks);
+    verdict("Successful run has no error detail",r.run.reason==CSP_CHECK_OK && r.detail==CSP_DIAG_NONE && r.sync_fault==SYNC_DIAG_NONE);
     /* Readiness: production command owns all enable attempts until shutdown. */
     const int32_t delta_pair[2]={3,-3};
     init_disabled(3); r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
@@ -320,6 +350,20 @@ int main(void)
     verdict("P1 startup refusal reports rejected shutdown and still attempts second axis",
         !r.started&&r.enable_attempted_mask==3U&&stopped(&r,3)&&
         r.shutdown_enqueued_mask==2U&&auth[0]==MOTION_AUTH_FAULT&&auth[1]==MOTION_AUTH_FAULT);
+    init_disabled(3); armed=false; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("Diagnostic reports disarmed startup",r.run.reason==CSP_CHECK_INVALID && r.detail==CSP_DIAG_DISARMED && enable_calls==0U);
+    init_disabled(3); axis_z.csp_pdo_verified=false; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("Diagnostic reports Z PDO mismatch",r.run.reason==CSP_CHECK_INVALID && r.detail==CSP_DIAG_PDO && r.detail_axis==2U && enable_calls==0U);
+    init_disabled(3); fail_read_mask=2U; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("Diagnostic reports failed Z read",r.detail==CSP_DIAG_READ_DRIVE && r.detail_axis==2U && enable_calls==0U);
+    init_disabled(3); fail_enable_mask=2U; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("Diagnostic reports second enable failure",r.detail==CSP_DIAG_ENABLE && r.detail_axis==2U && stopped(&r,3));
+    init_disabled(3); stale_target_mask=1U; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("Diagnostic reports X target mismatch",r.detail==CSP_DIAG_TARGET_MISMATCH && r.detail_axis==1U && stopped(&r,3));
+    init_disabled(3); enable_delay_us=CSP_STARTUP_REVIEW_BUDGET_MS*1000U; r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
+    verdict("Diagnostic reports startup budget expiry",r.run.reason==CSP_CHECK_TRANSPORT && r.detail==CSP_DIAG_START_BUDGET && enable_calls==1U);
+    init_disabled(3); r=CspProduction_PrepareAndRun(3,bad,&hooks);
+    verdict("Diagnostic reports invalid plan",r.detail==CSP_DIAG_PLAN && enable_calls==0U);
     csp_stop_observation_t stop=observe(0);
     verdict("P4 immediate both-off observation",stop.observed_mask==3U&&stop.attempts[0]==1U&&stop.attempts[1]==1U&&stop_attempts==0);
     stop=observe(1);

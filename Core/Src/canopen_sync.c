@@ -38,8 +38,14 @@ static bool ControllerIdle(void)
 /* Caller holds interrupt exclusion (or is the equal-priority CAN/TIM ISR).
  * Cancel further SYNC before requesting abort of any outstanding target.
  * Abort requests do not certify physical stop or removal of drive buffers. */
-static void FailGated(void)
+static void LatchFaultDetail(sync_diag_t detail)
 {
+    if (sync_state.fault_detail==SYNC_DIAG_NONE) sync_state.fault_detail=detail;
+}
+
+static void FailGated(sync_diag_t detail)
+{
+    LatchFaultDetail(detail);
     sync_tx_fault = true;
     sync_state.enabled = false;
     sync_state.confirmed_targets = 0U;
@@ -86,6 +92,7 @@ void CANopen_SYNC_Init(void)
     sync_abort_requested = false;
 
     sync_tx_fault = false;
+    sync_state.fault_detail = SYNC_DIAG_NONE;
 }
 
 
@@ -187,7 +194,7 @@ HAL_StatusTypeDef CANopen_SYNC_QueueTarget(uint8_t axis_bit, int32_t position,
         sync_state.pending_target = axis_bit;
         target_abort_requested = false;
     } else {
-        FailGated();
+        FailGated(SYNC_DIAG_TARGET_SUBMIT);
         if (status == HAL_OK) status = HAL_ERROR;
     }
     __set_PRIMASK(primask);
@@ -204,7 +211,7 @@ bool CANopen_SYNC_GateAllowsTx(const CAN_TxHeaderTypeDef *h, const uint8_t *d)
     if ((h->StdId == AXIS_RPDO1_COB_ID(APP_X_NODE_ID) || h->StdId == AXIS_RPDO1_COB_ID(APP_Z_NODE_ID)) && h->DLC == 7U) {
         uint16_t cw = (uint16_t)d[0] | ((uint16_t)d[1] << 8);
         if (cw == 0x0002U || cw == 0x0006U || cw == 0x010FU) {
-            FailGated();
+            FailGated(SYNC_DIAG_STOP_REQUEST);
             return true;
         }
     }
@@ -220,7 +227,7 @@ void CANopen_SYNC_Stop(void)
 {
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
-    if (sync_state.target_gated && sync_state.enabled) FailGated();
+    if (sync_state.target_gated && sync_state.enabled) FailGated(SYNC_DIAG_STOP_REQUEST);
     sync_state.enabled = false;
     sync_state.timer_ticks = 0U;
     __set_PRIMASK(primask);
@@ -268,6 +275,7 @@ HAL_StatusTypeDef CANopen_SYNC_ResetFault(void)
         return HAL_BUSY;
     }
     sync_tx_fault = false;
+    sync_state.fault_detail = SYNC_DIAG_NONE;
     sync_abort_requested = false;
     sync_state.target_gated = false;
     sync_state.required_targets = 0U;
@@ -438,12 +446,16 @@ void CANopen_SYNC_TimerTick(void)
      */
     if (sync_state.target_gated && (sync_state.tx_pending || sync_state.pending_target ||
         sync_state.confirmed_targets != sync_state.required_targets || !ControllerIdle())) {
-        FailGated();
+        FailGated(sync_state.tx_pending ? SYNC_DIAG_DEADLINE_SYNC_PENDING :
+                  sync_state.pending_target ? SYNC_DIAG_DEADLINE_TARGET_PENDING :
+                  sync_state.confirmed_targets != sync_state.required_targets ?
+                    SYNC_DIAG_DEADLINE_TARGET_MISSING : SYNC_DIAG_DEADLINE_CONTROLLER_BUSY);
         __set_PRIMASK(primask);
         return;
     }
     if (sync_state.tx_pending)
     {
+        LatchFaultDetail(SYNC_DIAG_DEADLINE_SYNC_PENDING);
         sync_tx_fault = true;
         sync_state.enabled = false;
         __set_PRIMASK(primask);
@@ -469,8 +481,8 @@ void CANopen_SYNC_TimerTick(void)
     }
     else
     {
-        if (sync_state.target_gated) FailGated();
-        else { sync_tx_fault = true; sync_state.enabled = false; }
+        if (sync_state.target_gated) FailGated(SYNC_DIAG_SYNC_SUBMIT);
+        else { LatchFaultDetail(SYNC_DIAG_SYNC_SUBMIT); sync_tx_fault = true; sync_state.enabled = false; }
     }
     __set_PRIMASK(primask);
 }
@@ -525,7 +537,7 @@ void CANopen_SYNC_OnTxAbort(uint32_t mailbox)
 {
     if (sync_state.pending_target && mailbox == sync_state.target_mailbox) {
         sync_state.pending_target = 0U;
-        FailGated();
+        FailGated(SYNC_DIAG_TARGET_ABORT);
         return;
     }
     /*
@@ -543,6 +555,7 @@ void CANopen_SYNC_OnTxAbort(uint32_t mailbox)
     }
 
     /* The pending SYNC was aborted. */
+    LatchFaultDetail(SYNC_DIAG_SYNC_ABORT);
     sync_tx_fault = true;
     sync_state.enabled = false;
     sync_state.tx_pending = false;
@@ -563,13 +576,14 @@ void CANopen_SYNC_OnCanError(uint32_t error_code)
             (HAL_CAN_ERROR_TX_ALST2 | HAL_CAN_ERROR_TX_TERR2);
         if ((error_code & target_errors) != 0U) {
             sync_state.pending_target = 0U;
-            FailGated();
+            FailGated(SYNC_DIAG_TARGET_CAN_ERROR);
         }
     }
     if (sync_state.target_gated && sync_state.enabled && (error_code & HAL_CAN_ERROR_BOF))
-        FailGated();
+        FailGated(SYNC_DIAG_BUS_OFF);
     /* A bus-off between SYNC frames is also a scheduler fault. */
     if ((error_code & HAL_CAN_ERROR_BOF) != 0U) {
+        LatchFaultDetail(SYNC_DIAG_BUS_OFF);
         sync_tx_fault = true;
         sync_state.enabled = false;
     }
@@ -603,6 +617,7 @@ void CANopen_SYNC_OnCanError(uint32_t error_code)
             break;
 
         default:
+            LatchFaultDetail(SYNC_DIAG_INVALID_MAILBOX);
             sync_tx_fault = true;
             sync_state.enabled = false;
             return;
@@ -615,6 +630,7 @@ void CANopen_SYNC_OnCanError(uint32_t error_code)
     if ((error_code &
          (mailbox_errors | HAL_CAN_ERROR_BOF)) != 0U)
     {
+        LatchFaultDetail(SYNC_DIAG_SYNC_CAN_ERROR);
         sync_tx_fault = true;
         sync_state.enabled = false;
 
@@ -652,6 +668,7 @@ void CANopen_SYNC_CheckTimeout(void)
     __disable_irq();
     if (sync_state.tx_pending &&
         (uint32_t)(HAL_GetTick() - sync_tx_start_ms) >= sync_state.period_ms) {
+        LatchFaultDetail(SYNC_DIAG_SYNC_TIMEOUT);
         sync_tx_fault = true;
         sync_state.enabled = false;
         if (!sync_abort_requested) {

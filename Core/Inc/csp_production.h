@@ -4,6 +4,7 @@
 #include "csp.h"
 #include "axis.h"
 #include "app_config.h"
+#include "canopen_sync.h"
 
 
 /* Bench adapter. The application owns the physical clearance, drive enable,
@@ -18,8 +19,63 @@ typedef struct {
     bool (*read_drive)(void *context, axis_t *axis, int32_t *position, int32_t *velocity);
 } csp_production_hooks_t;
 
+/* Reporting only: first failed check, independent of CSP_CHECK_* reason.
+ * Axis is a bit (X=1, Z=2, system/unspecified=0); cycle=0 means pre/post-run. */
+typedef enum {
+    CSP_DIAG_NONE=0,
+    CSP_DIAG_ARGUMENT=101,
+    CSP_DIAG_START_BUDGET=102,
+    CSP_DIAG_SESSION=103,
+    CSP_DIAG_CANCELLED=104,
+    CSP_DIAG_DISARMED=105,
+    CSP_DIAG_SYNC_BUSY=106,
+    CSP_DIAG_SYNC_FAULT=107,
+    CSP_DIAG_LOG_BUSY=108,
+    CSP_DIAG_READ_DRIVE=109,
+    CSP_DIAG_POWER_OFF=110,
+    CSP_DIAG_NOT_STATIONARY=111,
+    CSP_DIAG_PDO=112,
+    CSP_DIAG_NMT=113,
+    CSP_DIAG_HEARTBEAT=114,
+    CSP_DIAG_AUTH=115,
+    CSP_DIAG_REFERENCE=116,
+    CSP_DIAG_PLAN=117,
+    CSP_DIAG_LOG_CAPACITY=118,
+    CSP_DIAG_ENABLE=119,
+    CSP_DIAG_READ_TARGET_LIMITS=120,
+    CSP_DIAG_START_POSITION=121,
+    CSP_DIAG_TARGET_MISMATCH=122,
+    CSP_DIAG_LIMITS_MISMATCH=123,
+    CSP_DIAG_CACHED_HEALTH=124,
+    CSP_DIAG_RUN_REFUSED=125,
+    CSP_DIAG_SYNC_START=201,
+    CSP_DIAG_EXCHANGE_BEGIN=202,
+    CSP_DIAG_TARGET_DEADLINE=203,
+    CSP_DIAG_SYNC_DEADLINE=204,
+    CSP_DIAG_FEEDBACK_DEADLINE=205,
+    CSP_DIAG_TARGET_CYCLE=206,
+    CSP_DIAG_TARGET_PENDING=207,
+    CSP_DIAG_TARGET_DUPLICATE=208,
+    CSP_DIAG_TARGET_PHASE=209,
+    CSP_DIAG_TARGET_QUEUE=210,
+    CSP_DIAG_TARGET_CONFIRM=211,
+    CSP_DIAG_SYNC_CYCLE=212,
+    CSP_DIAG_SYNC_PHASE=213,
+    CSP_DIAG_FEEDBACK_CYCLE=214,
+    CSP_DIAG_FEEDBACK_PHASE=215,
+    CSP_DIAG_CYCLE_RECHECK=216,
+    CSP_DIAG_EXCHANGE_STATE=217,
+    CSP_DIAG_POLL_CAP=218,
+    CSP_DIAG_SYNC_FINISH=219,
+    CSP_DIAG_SHUTDOWN=220
+} csp_diag_t;
+
 typedef struct {
     csp_desk_run_report_t run;
+    csp_diag_t detail;
+    sync_diag_t sync_fault;
+    uint8_t detail_axis;
+    uint32_t detail_cycle;
     bool started, clean_finished;
     uint8_t shutdown_attempted_mask, shutdown_enqueued_mask;
     uint8_t initial_off_mask, enable_attempted_mask;
