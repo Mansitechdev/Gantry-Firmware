@@ -1,3 +1,4 @@
+#include "csp_config.h"
 #include "canopen_sync.h"
 #include "can_driver.h"
 #include <stdio.h>
@@ -48,31 +49,31 @@ int main(void) {
     verdict("queue Z is not completion",CANopen_SYNC_QueueTarget(2,20,30)==HAL_OK && s->confirmed_targets==1);
     CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX1);
     verdict("both targets confirmed",s->confirmed_targets==3 && target_sent==2);
-    tick(9); verdict("no SYNC before timer deadline",sync_sent==0);
+    tick(CSP_CYCLE_PERIOD_MS - 1U); verdict("no SYNC before timer deadline",sync_sent==0);
     chosen_mailbox=CAN_TX_MAILBOX2; tick(1);
     verdict("both confirmations permit exactly one SYNC",sync_sent==1 && s->tx_pending && s->cycle_count==1 && s->completed_cycle_count==0 && s->confirmed_targets==0);
     verdict("queued SYNC is not completed-cycle evidence",!CANopen_SYNC_GetCompletedCycle(&cycle));
     verdict("next target blocked until SYNC TXOK",CANopen_SYNC_QueueTarget(1,10,30)==HAL_BUSY);
     CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX2);
     verdict("completed cycle snapshot",CANopen_SYNC_GetCompletedCycle(&cycle) && cycle.cycle==1 && cycle.completed_dwt==DWT->CYCCNT);
-    tick(10); verdict("old confirmations cannot authorize next SYNC",sync_sent==1 && CANopen_SYNC_HasTxFault() && !s->enabled);
-    init(); CANopen_SYNC_StartTargetGated(3); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0); tick(10);
+    tick(CSP_CYCLE_PERIOD_MS); verdict("old confirmations cannot authorize next SYNC",sync_sent==1 && CANopen_SYNC_HasTxFault() && !s->enabled);
+    init(); CANopen_SYNC_StartTargetGated(3); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0); tick(CSP_CYCLE_PERIOD_MS);
     verdict("partial confirmation suppresses SYNC",sync_sent==0 && CANopen_SYNC_HasTxFault());
-    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); tick(10);
+    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); tick(CSP_CYCLE_PERIOD_MS);
     verdict("late target aborts once and suppresses SYNC",sync_sent==0 && test_abort_count==1 && s->pending_target==1 && CANopen_SYNC_HasTxFault());
     verdict("reset refuses pending target",CANopen_SYNC_ResetFault()==HAL_BUSY);
     CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
     verdict("late completion cannot clear fault or confirm",s->confirmed_targets==0 && CANopen_SYNC_HasTxFault() && !s->pending_target);
     verdict("explicit reset only after ownership released",CANopen_SYNC_ResetFault()==HAL_OK);
-    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnTxAbort(CAN_TX_MAILBOX0); tick(10);
+    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnTxAbort(CAN_TX_MAILBOX0); tick(CSP_CYCLE_PERIOD_MS);
     verdict("target abort suppresses SYNC",sync_sent==0 && CANopen_SYNC_HasTxFault() && !s->pending_target);
-    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnCanError(HAL_CAN_ERROR_TX_TERR0); tick(10);
+    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnCanError(HAL_CAN_ERROR_TX_TERR0); tick(CSP_CYCLE_PERIOD_MS);
     verdict("target terminal error suppresses SYNC",sync_sent==0 && CANopen_SYNC_HasTxFault() && !s->pending_target);
-    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnCanError(HAL_CAN_ERROR_BOF); tick(10);
+    init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_QueueTarget(1,0,30); CANopen_SYNC_OnCanError(HAL_CAN_ERROR_BOF); tick(CSP_CYCLE_PERIOD_MS);
     verdict("bus-off aborts pending target",sync_sent==0 && CANopen_SYNC_HasTxFault() && test_abort_count==1);
     init(); CANopen_SYNC_StartTargetGated(1); fail_enqueue=true;
     verdict("enqueue failure latches fault",CANopen_SYNC_QueueTarget(1,0,30)==HAL_ERROR && CANopen_SYNC_HasTxFault());
-    init(); CANopen_SYNC_StartTargetGated(2); CANopen_SYNC_QueueTarget(2,0,30); CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0); tick(10);
+    init(); CANopen_SYNC_StartTargetGated(2); CANopen_SYNC_QueueTarget(2,0,30); CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0); tick(CSP_CYCLE_PERIOD_MS);
     verdict("single-axis gate works",sync_sent==1 && s->tx_pending);
     init(); CANopen_SYNC_StartTargetGated(1); CAN_TxHeaderTypeDef h={.StdId=0x80,.DLC=0}; uint8_t data[8]={0};
     verdict("raw SYNC cannot bypass target gate",!CANopen_SYNC_GateAllowsTx(&h,data));
@@ -80,7 +81,7 @@ int main(void) {
     h.StdId=0x601; verdict("unrelated traffic blocked during gate",!CANopen_SYNC_GateAllowsTx(&h,data));
     CANopen_SYNC_QueueTarget(1,0,30); h.StdId=0x201; h.DLC=7; data[0]=2;
     verdict("approved stop cancels gate before enqueue",CANopen_SYNC_GateAllowsTx(&h,data) && !s->enabled && CANopen_SYNC_HasTxFault() && test_abort_count==1);
-    tick(10); verdict("no SYNC after stop",sync_sent==0);
+    tick(CSP_CYCLE_PERIOD_MS); verdict("no SYNC after stop",sync_sent==0);
     cycle=(canopen_sync_cycle_t){.cycle=1,.period_ms=10,.scheduled_dwt=100,.completed_dwt=120};
     verdict("current feedback time accepted",CANopen_SYNC_FeedbackIsCurrent(&cycle,130,140,1000));
     verdict("pre-completion, future, stale feedback rejected",!CANopen_SYNC_FeedbackIsCurrent(&cycle,119,140,1000)&&!CANopen_SYNC_FeedbackIsCurrent(&cycle,150,140,1000)&&!CANopen_SYNC_FeedbackIsCurrent(&cycle,130,10100,1000));
@@ -92,14 +93,14 @@ int main(void) {
     verdict("C12 clean finish refuses pending target",CANopen_SYNC_FinishTargetGated()==HAL_BUSY);
     CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
     verdict("C12 clean finish refuses unapplied target",CANopen_SYNC_FinishTargetGated()==HAL_BUSY);
-    tick(10);
+    tick(CSP_CYCLE_PERIOD_MS);
     verdict("C12 clean finish refuses pending SYNC",CANopen_SYNC_FinishTargetGated()==HAL_BUSY);
     CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
     test_completion_flags=CAN_FLAG_RQCP0;
     verdict("C12 clean finish refuses unresolved IRQ",CANopen_SYNC_FinishTargetGated()==HAL_BUSY);
     test_completion_flags=0;
     verdict("C12 clean finish after completed cycle",CANopen_SYNC_FinishTargetGated()==HAL_OK && !s->enabled && !CANopen_SYNC_HasTxFault());
-    tick(20); verdict("C12 no further SYNC after clean finish",sync_sent==1);
+    tick(2U * CSP_CYCLE_PERIOD_MS); verdict("C12 no further SYNC after clean finish",sync_sent==1);
     init(); CANopen_SYNC_StartTargetGated(1); CANopen_SYNC_Stop();
     verdict("C12 abort remains latched and cannot clean finish",CANopen_SYNC_HasTxFault() && CANopen_SYNC_FinishTargetGated()==HAL_BUSY);
     printf("\nSYNC gate Results: %u passed, %u failed\n",passed,failed); return failed?1:0;

@@ -1,3 +1,4 @@
+#include "csp_config.h"
 #include "canopen_sync.h"
 #include "can_driver.h"
 
@@ -150,7 +151,7 @@ HAL_StatusTypeDef CANopen_SYNC_Start(uint32_t period_ms)
 HAL_StatusTypeDef CANopen_SYNC_StartTargetGated(uint8_t axis_mask)
 {
     if (axis_mask == 0U || (axis_mask & ~3U) != 0U) return HAL_ERROR;
-    return Start(10U, axis_mask);
+    return Start(CSP_CYCLE_PERIOD_MS, axis_mask);
 }
 
 HAL_StatusTypeDef CANopen_SYNC_QueueTarget(uint8_t axis_bit, int32_t position,
