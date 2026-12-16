@@ -49,7 +49,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define FIRMWARE_BUILD_NAME "lab-csp-p4-stop-review"
+#define FIRMWARE_BUILD_NAME "lab-w16-torque-readout"
 /* Review build: production commands stay locked until supervised safety review. */
 #ifndef CSP_PRODUCTION_ENABLE
 #define CSP_PRODUCTION_ENABLE 0
@@ -285,8 +285,20 @@ static void Console_PrintScaling(uint8_t node_id)
         {0x6066, 0x00, "Following error timeout"},
         {0x605A, 0x00, "Quick-stop option"},
         {0x605B, 0x00, "Shutdown option"},
-        {0x605C, 0x00, "Disable operation option"},
-        {0x605D, 0x00, "Halt option"}
+		{0x605C, 0x00, "Disable operation option"},
+		{0x605D, 0x00, "Halt option"},
+
+		/* Read-only torque capability and configuration diagnostics. */
+		{0x6502, 0x00, "Supported drive modes"},
+		{0x3202, 0x00, "Drive submode"},
+		{0x6071, 0x00, "Target torque"},
+		{0x6072, 0x00, "Maximum torque"},
+		{0x6073, 0x00, "Maximum current"},
+		{0x6076, 0x00, "Motor rated torque"},
+		{0x6077, 0x00, "Actual torque"},
+		{0x6080, 0x00, "Maximum motor speed"},
+		{0x6087, 0x00, "Torque slope"},
+		{0x60B2, 0x00, "Torque offset"}
     };
 
     char msg[120];
