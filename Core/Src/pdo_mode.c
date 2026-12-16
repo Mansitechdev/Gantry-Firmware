@@ -1,4 +1,5 @@
 #include "pdo_mode.h"
+#include "csp_config.h"
 #include "can_driver.h"
 #include "canopen_sdo.h"
 #include "canopen_nmt.h"
@@ -89,8 +90,8 @@ static bool csp_prerequisites(transaction_t *t, axis_t *a,
     if (!read8_eq(t,a,0x60C2U,2U,0xFDU))
         return false;
     if (CANopen_ReadU32(a->node_id,0x1006U,0U,&sync_us,PDO_TIMEOUT_MS)!=HAL_OK ||
-        !context_ok(t,a) || (sync_us!=0U && sync_us!=10000U))
-        return set_diag(t,a,0x1006U,0U,10000U,sync_us);
+        !context_ok(t,a) || (sync_us!=0U && sync_us!=CSP_CYCLE_PERIOD_US))
+        return set_diag(t,a,0x1006U,0U,CSP_CYCLE_PERIOD_US,sync_us);
     const uint16_t ids[4]={a->rpdo1_cob_id,a->rpdo2_cob_id,a->tpdo1_cob_id,a->tpdo2_cob_id};
     for (unsigned i=0;i<4;i++) {
         uint32_t cob=0U;
