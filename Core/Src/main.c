@@ -50,7 +50,15 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#if CSP_CYCLE_PERIOD_MS == 10U
 #define FIRMWARE_BUILD_NAME "lab-w16-csp-period10"
+#elif CSP_CYCLE_PERIOD_MS == 5U
+#define FIRMWARE_BUILD_NAME "lab-w16-csp-period5"
+#elif CSP_CYCLE_PERIOD_MS == 2U
+#define FIRMWARE_BUILD_NAME "lab-w16-csp-period2"
+#elif CSP_CYCLE_PERIOD_MS == 1U
+#define FIRMWARE_BUILD_NAME "lab-w16-csp-period1"
+#endif
 /* Review build: production commands stay locked until supervised safety review. */
 #ifndef CSP_PRODUCTION_ENABLE
 #define CSP_PRODUCTION_ENABLE 0
