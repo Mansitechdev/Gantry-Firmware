@@ -1,3 +1,4 @@
+/* canopen_pdo.c — PDO encoding/decoding and legacy TPDO configuration helpers. Depends on CAN transport, SDO and NMT; current paired PDO transaction is owned by pdo_mode. */
 #include "canopen_pdo.h"
 #include "app_config.h"
 #include "can_driver.h"

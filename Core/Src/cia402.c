@@ -1,3 +1,4 @@
+/* cia402.c — CiA402 statusword decoding and controlword selection helpers. Pure value conversion; no CAN or drive state ownership. */
 #include "cia402.h"
 
 cia402_state_t CIA402_DecodeState(uint16_t statusword)

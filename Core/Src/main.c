@@ -1,4 +1,6 @@
 /* USER CODE BEGIN Header */
+/* Hardware startup, CubeMX peripheral initialization, main-loop service and
+ * HAL callback forwarding. Application command/session logic is separate. */
 /**
   ******************************************************************************
   * @file           : main.c

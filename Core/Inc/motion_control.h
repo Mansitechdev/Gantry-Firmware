@@ -1,3 +1,4 @@
+/* motion_control.h — Per-axis authorization, preparation, CiA402 enable/clear, PP and guarded halt routines. Depends on application arming, CANopen and CAN policy. */
 #ifndef MOTION_CONTROL_H
 #define MOTION_CONTROL_H
 
@@ -6,7 +7,9 @@
 #include <stdbool.h>
 
 /* Global motion safety permission check */
+/* Check known axis, global arm, operational NMT, valid reference/window and no auth fault; true is a prerequisite, not stand-alone motion approval. */
 bool Motion_IsPermitted(const axis_t *axis);
+/* Return application-owned arm flag; does not read hardware or imply torque state. */
 bool Motion_IsSystemArmed(void);
 typedef enum
 {
@@ -16,19 +19,28 @@ typedef enum
     MOTION_AUTH_MOVING,
     MOTION_AUTH_FAULT
 } motion_auth_state_t;
+/* Test X position against validated runtime bounds; false when invalid. */
 bool Motion_XBenchWindowContains(int32_t position);
+/* Test Z position against validated runtime bounds; false when invalid. */
 bool Motion_ZBenchWindowContains(int32_t position);
+/* Test known axis and position against usable configured runtime window; no motion or drive-limit proof. */
 bool Motion_BenchWindowContains(const axis_t *axis, int32_t position);
+/* Return software authorization enum for known axis; unknown defaults disabled. */
 motion_auth_state_t Motion_GetAuthState(const axis_t *axis);
+/* Return per-axis scoped enable flag; false for unknown axis. */
 bool Motion_IsEnableSequenceActive(const axis_t *axis);
+/* Enter INITIALIZING from DISABLED for permitted axis; true if accepted; movement gate stays closed. */
 bool Motion_AuthBeginInitialization(axis_t *axis);
+/* Latch software fault for known axis and close preparation/write/enable/motion scopes; no drive stop certification. */
 void Motion_AuthFault(axis_t *axis);
+/* Revoke authorization/scopes for known axis without clearing latched fault; does not remove holding torque. */
 void Motion_AuthDisable(axis_t *axis);
 
 /*
  * Identify a configured axis for a fault-response stop.
  * This grants no permission to move or transmit CAN frames.
  */
+/* Return true only for the two configured axis instances. */
 bool Motion_IsKnownAxis(const axis_t *axis);
 
 typedef enum
@@ -39,19 +51,23 @@ typedef enum
     MOTION_RESULT_COMM_ERROR
 } motion_result_t;
 
+/* Poll known axis for expected CiA402 state using timeout ms; return motion result; needs live CAN. */
 motion_result_t Motion_WaitForState(
     axis_t *axis,
     cia402_state_t expected_state,
     uint32_t timeout_ms);
 
+/* Poll axis statusword mask for desired bit state with timeout ms; return motion result; needs live CAN. */
 motion_result_t Motion_WaitStatuswordBit(
     axis_t *axis,
     uint16_t mask,
     uint8_t expected_set,
     uint32_t timeout_ms);
+/* Reconcile stationary target and verify bounded configuration for initializing axis; return motion result; existing guards required. */
 motion_result_t Motion_PrepareAxis(axis_t *axis);
+/* Clear authorization/drive fault through existing checked path for axis; return motion result; disarmed and existing physical prerequisites required. */
 motion_result_t Motion_ClearFault(axis_t *axis);
-/* PP only until the separate CSP integration is validated. */
+/* Prepare and enable axis in checked mode/submode with timeout ms; return motion result. Called for PP or internally during CSP startup; no standalone CSP console enable. */
 motion_result_t Motion_EnableAxis(
     axis_t *axis,
     int8_t mode,
@@ -75,13 +91,18 @@ typedef struct
     int32_t position_first;
     int32_t position_second;
 } motion_x_stop_report_t;
+/* Sample stationary feedback for X into report; true if feedback checks pass. Does not request stop. */
 bool Motion_XReadStopFeedback(motion_x_stop_report_t *report);
+/* Return last X software stop report by value; not physical safety evidence. */
 motion_x_stop_report_t Motion_GetLastXStopReport(void);
 /* Same standstill observations for Z; stop_verified requires a successful
  * software Halt + feedback, never just static encoder feedback. */
+/* Sample stationary feedback for Z into report; true if feedback checks pass. Does not request stop. */
 bool Motion_ZReadStopFeedback(motion_x_stop_report_t *report);
+/* Return last Z software stop report by value; not physical safety evidence. */
 motion_x_stop_report_t Motion_GetLastZStopReport(void);
 
+/* Request existing guarded halt for known axis and check feedback; return motion result; not emergency-stop certification. */
 motion_result_t Motion_HaltAxis(
     axis_t *axis);
 
@@ -94,6 +115,7 @@ typedef struct
     int32_t velocity;       /* Signed 0x606C, drive units. */
     uint8_t samples_ok;     /* Number of successful completion samples (0..3). */
 } motion_profile_diagnostic_t;
+/* Return last PP stage, HAL status and completion metrics by value. */
 motion_profile_diagnostic_t Motion_GetLastProfileDiagnostic(void);
 
 /* X-only timed Halt experiment. Starts a bounded profile move without waiting
@@ -112,13 +134,14 @@ typedef struct
     bool halt_sent;
     bool stop_verified;
 } motion_halt_test_report_t;
+/* Run existing guarded X-only timed halt experiment with target, drive velocity, delay ms and report output; return motion result. */
 motion_result_t Motion_HaltTestX(
     int32_t target_position, uint32_t profile_velocity,
     uint32_t delay_ms, motion_halt_test_report_t *report);
 
 /* Paired profile-position experiment. Diagnostics describe confirmed feedback;
  * a successful CAN enqueue alone never counts as a completed move or stop.
- * Always disabled in the ordinary Motion_lab_XZ_bench configuration. */
+ * Existing authorization and build policy apply. */
 typedef struct
 {
     uint8_t stage;
@@ -131,10 +154,12 @@ typedef struct
     bool x_halt_requested, z_halt_requested;
     bool x_stop_observed, z_stop_observed;
 } motion_xz_report_t;
+/* Run bounded paired PP relative deltas at drive velocity and timeout ms; fill report and return motion result; existing authorization required. */
 motion_result_t Motion_ProfilePositionXZ(
     int32_t dx, int32_t dz, uint32_t velocity, uint32_t timeout_ms,
     motion_xz_report_t *report);
 
+/* Run authorized PP absolute target at drive-specific velocity and timeout ms; return motion result; caller owns checked motion gate. */
 motion_result_t Motion_ProfilePosition(
     axis_t *axis,
     int32_t target_position,
@@ -157,6 +182,7 @@ typedef struct
 } motion_timing_result_t;
 
 
+/* Retained unavailable legacy timing API; current implementation returns communication error and clears supplied report, no movement. */
 motion_result_t Motion_ProfilePositionTimed(
     axis_t *axis,
     int32_t target_position,

@@ -1,3 +1,4 @@
+/* canopen_sync.c — Timer-driven SYNC and target mailbox ownership; tracks TX completion and first scheduler fault. Depends on HAL and CAN driver. Does not authorize physical motion. */
 #include "app_config.h"
 #include "axis.h"
 #include "canopen_sync.h"

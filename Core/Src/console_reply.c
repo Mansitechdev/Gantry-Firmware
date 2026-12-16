@@ -1,3 +1,4 @@
+/* console_reply.c — Terminal UART reply formatting. Depends on console transport and console_errors; does not determine motion success. */
 /* UART terminal reply formatting. No motion, CAN, or authorization ownership. */
 #include "console_reply.h"
 #include "console.h"

@@ -1,3 +1,4 @@
+/* sync_group.c — Legacy X1/X2 synchronization-group health/state model. Retained separately from current X/Z CSP exchange; depends on axis state. */
 #include "sync_group.h"
 #include <stddef.h>
 /* =========================================================

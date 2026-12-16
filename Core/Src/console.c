@@ -1,3 +1,4 @@
+/* console.c — Interrupt RX buffering, bounded main-loop echo, CR/LF handling and CSP cancellation latch. Depends on UART HAL and application dispatcher. */
 /* UART console transport and command buffering; application handlers remain separate. */
 #include "console.h"
 #include "console_reply.h"

@@ -1,3 +1,4 @@
+/* console_errors.h — Stable UART terminal reply result codes. Separate from motion results and CSP reason/detail codes. */
 #ifndef CONSOLE_ERRORS_H
 #define CONSOLE_ERRORS_H
 

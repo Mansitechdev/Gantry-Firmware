@@ -1,3 +1,4 @@
+/* console_registry.h — Single registry of command predicates, handler pointers, stable response keys and help text. Owns matching order, not authorization or motion. */
 #ifndef CONSOLE_REGISTRY_H
 #define CONSOLE_REGISTRY_H
 
@@ -74,6 +75,7 @@ static const console_command_entry_t console_command_table[] = {
 
 #define CONSOLE_COMMAND_COUNT (sizeof(console_command_table) / sizeof(console_command_table[0]))
 
+/* Find first matching row in requested gate partition; populate caller-owned args or return NULL. */
 static inline const console_command_entry_t *ConsoleRegistry_Find(
     const char *cmd, bool before_gate, console_command_args_t *args)
 {
@@ -85,7 +87,7 @@ static inline const console_command_entry_t *ConsoleRegistry_Find(
     return NULL;
 }
 
-/* Same raw-input whitelist as the original active-SYNC gate. */
+/* Test raw input against the existing active-SYNC exception whitelist; true if allowed through this gate. */
 static inline bool ConsoleRegistry_AllowedDuringSync(const char *cmd)
 {
     return strcmp(cmd,"tx diag")==0 || strncmp(cmd,"csp inspect",11U)==0 ||

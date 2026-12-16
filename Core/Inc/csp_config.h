@@ -1,3 +1,4 @@
+/* csp_config.h — Compile-time cycle selection and derived hold counts. Owns supported period values; no driver configuration writes. */
 #ifndef CSP_CONFIG_H
 #define CSP_CONFIG_H
 

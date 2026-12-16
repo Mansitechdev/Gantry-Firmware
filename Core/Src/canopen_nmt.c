@@ -1,3 +1,4 @@
+/* canopen_nmt.c — NMT request encoding. Delegates CAN transmission and authorization to can_driver. */
 #include "canopen_nmt.h"
 #include "can_driver.h"
 

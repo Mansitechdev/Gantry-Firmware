@@ -1,3 +1,4 @@
+/* csp.h — Fixed-point trajectory generator, feedback checks and transport-independent run loop. Depends on app_config/csp_config and injected transport callbacks. */
 #ifndef CSP_H
 #define CSP_H
 
@@ -50,11 +51,14 @@ typedef struct {
     uint32_t max_age_ms, max_follow_error, max_axis_error_difference;
 } csp_feedback_limits_t;
 
+/* Initialize generator from axis mask and two plans (start, bounds, delta); false on invalid plan. No CAN operation. */
 bool Csp_GeneratorInit(csp_generator_t *g, uint8_t mask,
                        const csp_axis_plan_t plans[2]);
+/* Advance initialized generator into next point output; false after last cycle or invalid arguments. */
 bool Csp_GeneratorNext(csp_generator_t *g, csp_point_t *point);
 /* Caller must associate feedback and point with the same completed SYNC.
  * A nonzero latch remains nonzero until a separate reviewed recovery. */
+/* Evaluate point, feedback, limits and sync evidence against generator; update supplied first-error latch and return reason. No CAN. */
 csp_check_t Csp_CheckFeedback(csp_check_t *latch,
                              const csp_generator_t *g,
                              const csp_point_t *point,
@@ -85,10 +89,12 @@ typedef struct {
     uint8_t final_valid_mask;
 } csp_desk_run_report_t;
 /* Success means all trajectory samples accepted, NOT physical completion. */
+/* Execute finite trajectory through supplied transport callbacks; return report. Caller owns transport, authorization and abort handling. */
 csp_desk_run_report_t Csp_RunDesk(uint8_t mask, const csp_axis_plan_t plans[2],
                                  const csp_feedback_limits_t *limits,
                                  const csp_desk_transport_t *transport);
-/* Offline runner with 50 start and 50 endpoint hold cycles. No CAN adapter. */
+/* Runner with 500 ms start and endpoint holds, derived from selected period. */
+/* Execute trajectory with period-derived start/end holds through supplied callbacks; return report. No direct CAN access. */
 csp_desk_run_report_t Csp_RunHeldDesk(uint8_t mask, const csp_axis_plan_t plans[2],
                                      const csp_feedback_limits_t *limits,
                                      const csp_desk_transport_t *transport);

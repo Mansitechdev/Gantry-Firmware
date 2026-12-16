@@ -1,3 +1,4 @@
+/* app_config.h — Compile-time constants and policy limits. Owns tunable application values, not hardware clock setup. Depends on csp_config.h. */
 #ifndef APP_CONFIG_H
 #define APP_CONFIG_H
 

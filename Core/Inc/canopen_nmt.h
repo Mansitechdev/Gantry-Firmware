@@ -1,3 +1,4 @@
+/* canopen_nmt.h — NMT request encoding. Delegates CAN transmission and authorization to can_driver. */
 #ifndef CANOPEN_NMT_H
 #define CANOPEN_NMT_H
 
@@ -22,6 +23,7 @@ typedef enum
 
 } canopen_nmt_state_t;
 
+/* Encode node ID and NMT command; return guarded enqueue status, not state transition confirmation. Requires running CAN. */
 HAL_StatusTypeDef CANopen_NMT_Send(
     uint8_t node_id,
     canopen_nmt_command_t command);

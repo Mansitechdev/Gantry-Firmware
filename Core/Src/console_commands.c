@@ -1,3 +1,4 @@
+/* console_commands.c — Command handlers, arming/session epoch, boot counters and verified PDO selection; main-loop RX supervision and diagnostic dispatch. Depends on console, motion, PDO and CSP modules. */
 /* Console command dispatch and existing application session supervision.
  * Keep authorization/session state private here: the original CAN RX drain
  * and command handlers share it, with no change to their interlocks. */

@@ -1,3 +1,4 @@
+/* can_driver.c — CAN hardware transport, timestamped RX queues and transmit authorization. Depends on HAL, axis state, motion authorization and SYNC gate. */
 #include "can_driver.h"
 #include "app_config.h"
 #include "axis.h"

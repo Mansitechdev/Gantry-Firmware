@@ -1,3 +1,4 @@
+/* csp_production.h — Production CSP preparation, target-gated exchanges, shutdown requests and first-failure reporting. Depends on motion, PDO, SDO, SYNC, logging and application session hooks. */
 #ifndef CSP_PRODUCTION_H
 #define CSP_PRODUCTION_H
 
@@ -82,15 +83,19 @@ typedef struct {
 } csp_production_report_t;
 
 /* Recognize exact 'csp x|z|xz ...' commands, including signed deltas. */
+/* Parse command into axis mask and signed deltas; true for recognized bounded syntax, not motion permission. */
 bool CspProduction_Parse(const char *command, uint8_t *mask, int32_t delta[2]);
 /* Cached health only; never performs an SDO or opens an authorization gate. */
+/* Evaluate cached drive/session/transport health for mask, heartbeat age and gate requirement; true if checks pass. No SDO. */
 bool CspProduction_Healthy(uint8_t mask, uint32_t heartbeat_timeout_ms,
                            bool gate_required);
+/* Run prepared axis plans with supplied hooks; return lifecycle report. Requires selected axes already prepared and valid session; no retry. */
 csp_production_report_t CspProduction_Run(uint8_t mask,
     const csp_axis_plan_t plans[2], const csp_production_hooks_t *hooks);
 /* Own the complete command lifecycle from disabled drives. A refusal after
  * any enable attempt requests shutdown of every attempted axis. No retry.
  * The caller still owns independent physical safety and post-stop readback. */
+/* Validate disabled drives, plan and session, prepare selected axes and run gated CSP; return lifecycle report. Approved physical clearance and independent load support required. */
 csp_production_report_t CspProduction_PrepareAndRun(uint8_t mask,
     const int32_t delta[2], const csp_production_hooks_t *hooks);
 /* Read-only shutdown observation; cooperative budget, not a safety deadline. */
@@ -100,6 +105,7 @@ typedef struct {
     uint16_t statusword[2];
     int32_t velocity[2];
 } csp_stop_observation_t;
+/* Poll supplied session/read/pause hooks for both axes off and stationary; return read-only observation. Not safety-rated. */
 csp_stop_observation_t CspProduction_ObserveStop(void *context,
     bool (*session_valid)(void *),
     bool (*read)(void *, axis_t *, int32_t *, int32_t *),

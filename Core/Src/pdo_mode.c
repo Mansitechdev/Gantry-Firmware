@@ -1,3 +1,4 @@
+/* pdo_mode.c — Paired PP/CSP configuration transaction and verification. Owns temporary configuration scopes; depends on SDO, NMT, drive state and session epoch. */
 #include "pdo_mode.h"
 #include "app_config.h"
 #include "csp_config.h"

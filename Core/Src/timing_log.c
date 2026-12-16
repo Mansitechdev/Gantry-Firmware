@@ -1,3 +1,4 @@
+/* timing_log.c — Fixed-capacity RAM timing samples and capture state. Depends on application capacity; no UART or CAN operations. */
 #include "timing_log.h"
 #include <stddef.h>
 

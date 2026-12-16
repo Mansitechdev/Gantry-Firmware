@@ -1,3 +1,4 @@
+/* motion_control.c — Per-axis authorization, preparation, CiA402 enable/clear, PP and guarded halt routines. Depends on application arming, CANopen and CAN policy. */
 #include "motion_control.h"
 #include "lab_motion_limits.h"
 #include "canopen_sdo.h"

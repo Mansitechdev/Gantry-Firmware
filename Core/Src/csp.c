@@ -1,3 +1,4 @@
+/* csp.c — Fixed-point trajectory generator, feedback checks and transport-independent run loop. Depends on app_config/csp_config and injected transport callbacks. */
 #include "csp.h"
 #include "csp_config.h"
 #include "lab_motion_limits.h"

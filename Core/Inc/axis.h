@@ -1,3 +1,4 @@
+/* axis.h — Axis identity, PDO identifiers and cached drive/session state. Owned jointly by application supervision and motion preparation; depends on CiA402 and app_config. */
 #ifndef AXIS_H
 #define AXIS_H
 

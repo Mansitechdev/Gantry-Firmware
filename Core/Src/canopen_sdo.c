@@ -1,3 +1,4 @@
+/* canopen_sdo.c — Expedited SDO reads/writes and reply matching. Uses dedicated response queue and CAN policy; confirmed write means response, not value readback. */
 #include "canopen_sdo.h"
 #include "can_driver.h"
 

@@ -1,3 +1,4 @@
+/* app_diagnostics.c — Read-only SDO diagnostics, feedback decoding and legacy UART diagnostic helpers. Depends on HAL, PDO/SDO and axis cache. */
 /* Application feedback adapters and legacy read-only CANopen diagnostics.
  * Moved from main.c without changing their implementations. */
 #include "app_diagnostics.h"

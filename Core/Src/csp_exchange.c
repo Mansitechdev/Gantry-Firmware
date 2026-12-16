@@ -1,3 +1,4 @@
+/* csp_exchange.c — Transport-independent target/SYNC/feedback state sequencing and budgets. No CAN calls; production supplies observations. */
 #include "csp_exchange.h"
 #include "app_config.h"
 #include <stddef.h>

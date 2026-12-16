@@ -1,3 +1,4 @@
+/* cia402.h — CiA402 statusword decoding and controlword selection helpers. Pure value conversion; no CAN or drive state ownership. */
 #ifndef CIA402_H
 #define CIA402_H
 
@@ -23,7 +24,10 @@ typedef enum
 #define CIA402_CONTROLWORD_NEW_SETPOINT     0x001F
 #define CIA402_CONTROLWORD_HALT             0x010F
 
+/* Decode relevant statusword bits to CiA402 state enum; pure function. */
 cia402_state_t CIA402_DecodeState(uint16_t statusword);
+/* Convert decoded CiA 402 state to a diagnostic string; no drive access. */
 const char *CIA402_StateToString(cia402_state_t state);
+/* Return controlword appropriate to supplied state, or zero for unsupported state; sends nothing. */
 uint16_t CIA402_GetEnableControlword(cia402_state_t state);
 #endif

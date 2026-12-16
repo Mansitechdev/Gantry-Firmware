@@ -1,3 +1,4 @@
+/* timing_log.h — Fixed-capacity RAM timing samples and capture state. Depends on application capacity; no UART or CAN operations. */
 #ifndef TIMING_LOG_H
 #define TIMING_LOG_H
 
@@ -27,21 +28,29 @@ typedef struct
     int32_t z_target;
 } timing_log_entry_t;
 
+/* Reset RAM capture count and running flag before use. */
 void TimingLog_Init(void);
 
+/* Clear logical sample count and enable capture; overwrites previous capture on record. */
 void TimingLog_Start(void);
 
+/* Stop recording while retaining records; no arguments or result. */
 void TimingLog_Stop(void);
 
+/* Return capture-running flag. */
 bool TimingLog_IsRunning(void);
 
+/* Stop and clear logical count; existing RAM bytes are not erased. */
 void TimingLog_Clear(void);
 
+/* Return retained sample count. */
 uint32_t TimingLog_GetCount(void);
 
+/* Append supplied sample to active buffer if valid and capacity remains; true on record, false otherwise. */
 bool TimingLog_Record(
     const timing_log_entry_t *entry);
 
+/* Return a pointer to retained sample at index, or NULL if out of range; read after capture stops. */
 const timing_log_entry_t *TimingLog_GetEntry(
     uint32_t index);
 

@@ -1,3 +1,4 @@
+/* csp_production.c — Production CSP preparation, target-gated exchanges, shutdown requests and first-failure reporting. Depends on motion, PDO, SDO, SYNC, logging and application session hooks. */
 #include "csp_production.h"
 #include "app_config.h"
 #include "csp_config.h"

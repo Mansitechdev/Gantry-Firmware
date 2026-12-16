@@ -1,3 +1,4 @@
+/* pdo_mode.h — Paired PP/CSP configuration transaction and verification. Owns temporary configuration scopes; depends on SDO, NMT, drive state and session epoch. */
 #ifndef PDO_MODE_H
 #define PDO_MODE_H
 #include "axis.h"
@@ -13,9 +14,11 @@ typedef struct {
 } pdo_mode_diag_t;
 /* Both axes must be disarmed, stationary and power-stage-off. A failure
  * may leave a partially changed configuration: no implicit rollback. */
+/* Configure both axes for requested PP/CSP under session epoch callback; fill diag and return success only after verification. Both axes off, disarmed and stationary. */
 bool PdoMode_Configure(axis_t *x, axis_t *z, pdo_mode_t mode,
                        uint32_t (*epoch)(void), pdo_mode_diag_t *diag);
 /* Read-only operational-state verification before starting idle SYNC. */
+/* Read-only verify both axes for requested PDO mode with session epoch and diag output; true only when checks pass. */
 bool PdoMode_Verify(axis_t *x, axis_t *z, pdo_mode_t mode,
                     uint32_t (*epoch)(void), pdo_mode_diag_t *diag);
 #endif
