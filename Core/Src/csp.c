@@ -1,4 +1,5 @@
 #include "csp.h"
+#include "csp_config.h"
 #include "lab_motion_limits.h"
 #include <stddef.h>
 
@@ -27,8 +28,13 @@ bool Csp_GeneratorInit(csp_generator_t *g, uint8_t mask,
     }
     /* Both axes share the same number of cycles. The integer tenths
      * accumulator never advances by more than three tenths per cycle. */
-    g->cycles = (uint32_t)((longest * CSP_SCALE + CSP_STEP_MAX_TENTHS - 1U) /
-                          CSP_STEP_MAX_TENTHS);
+    const uint64_t numerator =
+        longest * CSP_SCALE * CSP_BASELINE_PERIOD_MS;
+    const uint64_t denominator =
+        CSP_STEP_MAX_TENTHS * CSP_CYCLE_PERIOD_MS;
+
+    g->cycles = (uint32_t)(
+        (numerator + denominator - 1U) / denominator);
     if (g->cycles == 0U) g->cycles = 1U;
     g->next_cycle = 1U;
     g->mask = mask;
@@ -165,5 +171,5 @@ csp_desk_run_report_t Csp_RunHeldDesk(uint8_t mask, const csp_axis_plan_t plans[
                                      const csp_feedback_limits_t *limits,
                                      const csp_desk_transport_t *t)
 {
-    return run(mask,plans,limits,t,50U);
+    return run(mask,plans,limits,t,CSP_HOLD_CYCLES);
 }

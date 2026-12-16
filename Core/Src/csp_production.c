@@ -1,4 +1,5 @@
 #include "csp_production.h"
+#include "csp_config.h"
 #include "csp_exchange.h"
 #include "canopen_sync.h"
 #include "canopen_pdo.h"
@@ -263,7 +264,7 @@ csp_production_report_t CspProduction_Run(uint8_t mask,
     csp_production_report_t r={.run={.reason=CSP_CHECK_INVALID}};
     csp_generator_t generator;
     if (!hooks || !hooks->session_ok || !hooks->cancelled || !hooks->clocks_per_ms ||
-        !Csp_GeneratorInit(&generator,mask,plans) || generator.cycles+100U>TIMING_LOG_CAPACITY ||
+        !Csp_GeneratorInit(&generator,mask,plans) || generator.cycles+CSP_TOTAL_HOLD_CYCLES>TIMING_LOG_CAPACITY ||
         CANopen_SYNC_IsEnabled() || CANopen_SYNC_GetState()->tx_pending ||
         CANopen_SYNC_GetState()->pending_target || TimingLog_IsRunning() ||
         !hooks->session_ok(hooks->context) ||
@@ -342,7 +343,7 @@ csp_production_report_t CspProduction_PrepareAndRun(uint8_t mask,
             plans[i]=(csp_axis_plan_t){p,a->bench_min,a->bench_max,delta[i]};
         }
     }
-    if (!Csp_GeneratorInit(&test,mask,plans) || test.cycles+100U>TIMING_LOG_CAPACITY)
+    if (!Csp_GeneratorInit(&test,mask,plans) || test.cycles+CSP_TOTAL_HOLD_CYCLES>TIMING_LOG_CAPACITY)
         goto refused;
 
     /* The enable step and cyclic run are one command. Record ownership
