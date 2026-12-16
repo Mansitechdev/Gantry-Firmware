@@ -125,13 +125,21 @@ static bool configure_csp_period(transaction_t *t, axis_t *a)
         !context_ok(t,a))
         return set_diag(t,a,0x60C2U,1U,10U,UINT32_MAX);
 
+    /* Already configured for the selected period: no write. */
+    if (units == CSP_CYCLE_PERIOD_MS)
+        return true;
+
+    /* Experimental periods require an approved configuration.
+     * Preserve the validated baseline write transaction. */
+    if (CSP_CYCLE_PERIOD_MS != CSP_BASELINE_PERIOD_MS)
+        return set_diag(t,a,0x60C2U,1U,
+                        CSP_CYCLE_PERIOD_MS,units);
+
     /* Reject unexpected interpolation configurations. */
     if (units != 1U && units != 10U)
         return set_diag(t,a,0x60C2U,1U,10U,units);
 
-    /* Already configured: no unnecessary write. */
-    if (units == 10U)
-        return true;
+
 
     /* Only the observed 1 ms -> 10 ms transition is permitted.
      * The exponent is already -3 and is verified, not rewritten. */
