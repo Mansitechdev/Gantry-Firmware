@@ -49,7 +49,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define FIRMWARE_BUILD_NAME "lab-w16-torque-readout"
+#define FIRMWARE_BUILD_NAME "lab-w16-csp-period10"
 /* Review build: production commands stay locked until supervised safety review. */
 #ifndef CSP_PRODUCTION_ENABLE
 #define CSP_PRODUCTION_ENABLE 0
