@@ -302,6 +302,34 @@ int main(void) {
         !axis_z.config_write_active &&
         !test_system_armed);
 
+
+    setup();
+    fail_write=true;
+
+    verdict("Failed transaction cannot verify CSP configuration",
+        !config(PDO_MODE_CSP,&d) &&
+        !verify(PDO_MODE_CSP,&d) &&
+        !axis_x.config_write_active &&
+        !axis_z.config_write_active &&
+        !test_system_armed);
+
+    setup();
+    mismatch_write=true;
+
+    verdict("Readback failure cannot verify CSP configuration",
+        !config(PDO_MODE_CSP,&d) &&
+        !verify(PDO_MODE_CSP,&d) &&
+        !axis_x.config_write_active &&
+        !axis_z.config_write_active &&
+        !test_system_armed);
+
+    setup();
+    period[1]=TEST_PREVIOUS_PERIOD_MS;
+
+    verdict("Mixed interpolation settings cannot verify CSP",
+        !verify(PDO_MODE_CSP,&d) &&
+        no_changes());
+
     printf("\nPDO mode Results: %u passed, %u failed\n",passes,failures);
     return failures ? 1 : 0;
 }
