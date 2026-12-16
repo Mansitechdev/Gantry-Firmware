@@ -1,3 +1,4 @@
+#include "csp_config.h"
 /* Exercise the actual production adapter, held runner, deadline state machine,
  * timing logger and gated transport together. The bus, HAL clock, axis state
  * and shutdown enqueue are deterministic stubs, NOT physical drive evidence. */
@@ -11,6 +12,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <limits.h>
+
+#define EXPECTED_RAMP_CYCLES (100U / CSP_CYCLE_PERIOD_MS)
+#define EXPECTED_CYCLES     (EXPECTED_RAMP_CYCLES + CSP_TOTAL_HOLD_CYCLES)
+#define EXPECTED_PAIRED_TARGETS (2U * EXPECTED_CYCLES)
+
 
 axis_t axis_x,axis_z;
 static axis_t *const axes[]={&axis_x,&axis_z};
@@ -230,16 +236,16 @@ int main(void)
         !CspProduction_Parse("csp xx 1",&mask,delta)&&!CspProduction_Parse("csp z 251",&mask,delta)&&
         !CspProduction_Parse("csp x 999999999999999999999999",&mask,delta)&&!CspProduction_Parse("csp x 2junk",&mask,delta));
     init(3); csp_production_report_t r=CspProduction_Run(3,plans,&hooks);
-    verdict("C12 actual paired adapter: ordered targets, 110 completed cycles, fresh feedback, exact endpoints",
-        r.run.reason==CSP_CHECK_OK&&r.started&&r.clean_finished&&r.run.attempted_cycles==110&&
-        r.run.accepted_cycles==110&&sync_sent==110&&targets_sent==220&&feedback_count==110&&order_ok&&
+    verdict("C12 actual paired adapter: ordered targets, expected completed cycles, fresh feedback, exact endpoints",
+        r.run.reason==CSP_CHECK_OK&&r.started&&r.clean_finished&&r.run.attempted_cycles==EXPECTED_CYCLES&&
+        r.run.accepted_cycles==EXPECTED_CYCLES&&sync_sent==EXPECTED_CYCLES&&targets_sent==EXPECTED_PAIRED_TARGETS&&feedback_count==EXPECTED_CYCLES&&order_ok&&
         r.run.final_valid_mask==3&&r.run.final_position[0]==160&&r.run.final_position[1]==127);
     verdict("C12 paired clean finish shuts down both axes without latching transport fault",
         stopped(&r,3)&&r.shutdown_enqueued_mask==3&&!CANopen_SYNC_HasTxFault()&&auth[0]==MOTION_AUTH_DISABLED&&auth[1]==MOTION_AUTH_DISABLED);
-    const timing_log_entry_t *last=TimingLog_GetEntry(109);
-    verdict("C12 actual adapter records target-bearing timing log",TimingLog_GetCount()==110&&last&&last->cycle==110&&last->target_valid_mask==3&&last->x_target==160&&last->z_target==127);
+    const timing_log_entry_t *last=TimingLog_GetEntry(EXPECTED_CYCLES - 1U);
+    verdict("C12 actual adapter records target-bearing timing log",TimingLog_GetCount()==EXPECTED_CYCLES&&last&&last->cycle==EXPECTED_CYCLES&&last->target_valid_mask==3&&last->x_target==160&&last->z_target==127);
     init(2); r=CspProduction_Run(2,plans,&hooks);
-    verdict("C12 actual single-Z adapter leaves X out of target and shutdown masks",r.run.reason==CSP_CHECK_OK&&sync_sent==110&&targets_sent==110&&order_ok&&stopped(&r,2));
+    verdict("C12 actual single-Z adapter leaves X out of target and shutdown masks",r.run.reason==CSP_CHECK_OK&&sync_sent==EXPECTED_CYCLES&&targets_sent==EXPECTED_CYCLES&&order_ok&&stopped(&r,2));
     init(3); suppress_tx_mask=2; r=CspProduction_Run(3,plans,&hooks);
     verdict("C12 missing Z TXOK aborts before any SYNC",r.run.reason==CSP_CHECK_TRANSPORT&&sync_sent==0&&targets_sent==2&&stopped(&r,3)&&r.run.abort_requested&&CANopen_SYNC_HasTxFault());
     init(3); suppress_feedback_mask=2; r=CspProduction_Run(3,plans,&hooks);
@@ -265,7 +271,7 @@ int main(void)
     init_disabled(3); r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
     verdict("P3 combined paired command verifies both off before enabling, then runs and stops",
         r.initial_off_mask==3U&&r.enable_attempted_mask==3U&&enable_calls==2&&order_ok&&
-        r.run.reason==CSP_CHECK_OK&&r.run.accepted_cycles==110&&stopped(&r,3));
+        r.run.reason==CSP_CHECK_OK&&r.run.accepted_cycles==EXPECTED_CYCLES&&stopped(&r,3));
     init_disabled(1); r=CspProduction_PrepareAndRun(1,delta_pair,&hooks);
     verdict("P3 combined single X command excludes Z from enable and shutdown",
         r.run.reason==CSP_CHECK_OK&&r.enable_attempted_mask==1U&&enable_mask==1U&&
