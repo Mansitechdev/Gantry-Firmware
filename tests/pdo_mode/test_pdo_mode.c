@@ -183,6 +183,7 @@ int main(void) {
     verdict("F1 read-only verification refuses previous period",
         !verify(PDO_MODE_CSP,&d) && no_changes() &&
         d.index==0x60C2U && d.subindex==1U && d.observed==TEST_PREVIOUS_PERIOD_MS);
+#if CSP_CYCLE_PERIOD_MS == CSP_BASELINE_PERIOD_MS
     setup();
     period[0]=TEST_PREVIOUS_PERIOD_MS;
     period[1]=TEST_PREVIOUS_PERIOD_MS;
@@ -244,6 +245,38 @@ int main(void) {
         writes==7 &&
         nmts==4 &&
         verify(PDO_MODE_CSP,&d));
+#else
+
+    setup();
+    period[0] = TEST_PREVIOUS_PERIOD_MS;
+    period[1] = TEST_PREVIOUS_PERIOD_MS;
+
+    verdict("Experimental period mismatch refused",
+        !config(PDO_MODE_CSP,&d) && no_changes());
+
+    setup();
+    period[1] = TEST_PREVIOUS_PERIOD_MS;
+
+    verdict("Mixed interpolation periods refused",
+        !config(PDO_MODE_CSP,&d) && no_changes());
+
+    setup();
+
+    verdict("Matching experimental period accepted",
+        config(PDO_MODE_CSP,&d) &&
+        period[0] == CSP_CYCLE_PERIOD_MS &&
+        period[1] == CSP_CYCLE_PERIOD_MS &&
+        writes == 6 &&
+        verify(PDO_MODE_CSP,&d));
+
+    setup();
+    sync_us[0] = 0;
+    sync_us[1] = 0;
+
+    verdict("Matching period with zero SYNC object accepted",
+        config(PDO_MODE_CSP,&d) &&
+        verify(PDO_MODE_CSP,&d));
+#endif
     printf("\nPDO mode Results: %u passed, %u failed\n",passes,failures);
     return failures ? 1 : 0;
 }

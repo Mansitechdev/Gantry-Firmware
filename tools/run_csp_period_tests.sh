@@ -37,6 +37,17 @@ for p in 10 5 2 1; do
 
     "$work/production_$p"
 
+
+    gcc -std=gnu11 "${flags[@]}" \
+        Core/Src/pdo_mode.c \
+        Core/Src/cia402.c \
+        tests/can_authorization/mocks/mock_hal.c \
+        tests/can_authorization/mocks/mock_motion.c \
+        tests/pdo_mode/test_pdo_mode.c \
+        -o "$work/pdo_$p"
+
+    "$work/pdo_$p"
+
     echo "PERIOD ${p} ms: PASS"
 done
 
