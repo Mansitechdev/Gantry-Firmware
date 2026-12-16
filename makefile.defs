@@ -10,3 +10,27 @@ clean: clean-refactor-console
 clean-refactor-console:
 	-$(RM) ./Core/Src/console.o ./Core/Src/console.d ./Core/Src/console.su ./Core/Src/console.cyclo
 endif
+
+# Additional module extracted from main.c; skip once CubeIDE includes it.
+ifeq ($(filter %/console_commands.o,$(OBJS)),)
+USER_OBJS += ./Core/Src/console_commands.o
+ifneq ($(MAKECMDGOALS),clean)
+-include ./Core/Src/console_commands.d
+endif
+clean: clean-refactor-console_commands
+.PHONY: clean-refactor-console_commands
+clean-refactor-console_commands:
+	-$(RM) ./Core/Src/console_commands.o ./Core/Src/console_commands.d ./Core/Src/console_commands.su ./Core/Src/console_commands.cyclo
+endif
+
+# Additional module extracted from main.c; skip once CubeIDE includes it.
+ifeq ($(filter %/app_diagnostics.o,$(OBJS)),)
+USER_OBJS += ./Core/Src/app_diagnostics.o
+ifneq ($(MAKECMDGOALS),clean)
+-include ./Core/Src/app_diagnostics.d
+endif
+clean: clean-refactor-app_diagnostics
+.PHONY: clean-refactor-app_diagnostics
+clean-refactor-app_diagnostics:
+	-$(RM) ./Core/Src/app_diagnostics.o ./Core/Src/app_diagnostics.d ./Core/Src/app_diagnostics.su ./Core/Src/app_diagnostics.cyclo
+endif

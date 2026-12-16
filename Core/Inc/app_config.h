@@ -73,4 +73,21 @@
 
 /* Reference offsets are intentionally not defaulted: each command supplies
  * offsets relative to the physically validated current position. */
+/* Build identification and existing production opt-in. */
+#if CSP_CYCLE_PERIOD_MS == 10U
+#define FIRMWARE_BUILD_NAME "lab-w16-csp-period10"
+#elif CSP_CYCLE_PERIOD_MS == 5U
+#define FIRMWARE_BUILD_NAME "lab-w16-csp-period5"
+#elif CSP_CYCLE_PERIOD_MS == 2U
+#define FIRMWARE_BUILD_NAME "lab-w16-csp-period2"
+#elif CSP_CYCLE_PERIOD_MS == 1U
+#define FIRMWARE_BUILD_NAME "lab-w16-csp-period1"
+#endif
+/* Review build: production commands stay locked until supervised safety review. */
+#ifndef CSP_PRODUCTION_ENABLE
+#define CSP_PRODUCTION_ENABLE 0
+#endif
+#if CSP_PRODUCTION_ENABLE != 0 && CSP_PRODUCTION_ENABLE != 1
+#error "CSP_PRODUCTION_ENABLE must be 0 or 1"
+#endif
 #endif

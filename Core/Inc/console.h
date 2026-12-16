@@ -15,7 +15,7 @@ void Console_Print(const char *msg);
 bool Console_CancelRequested(void);
 void Console_ClearCancel(void);
 
-/* Application command handler (implemented in main.c until command extraction). */
-void Console_HandleCommand(const char *cmd);
+/* Application command dispatcher. */
+#include "console_commands.h"
 
 #endif
