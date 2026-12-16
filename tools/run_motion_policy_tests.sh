@@ -33,7 +33,7 @@ gcc "${flags[@]}" Core/Src/canopen_sync.c \
 "$work/sync_gate"
 echo '=== UART console receive and cancellation tests ==='
 gcc -std=c11 -Wall -Wextra -Werror -Wundef \
-  -Itests/console/mocks -ICore/Inc Core/Src/console.c \
+  -Itests/console/mocks -ICore/Inc Core/Src/console.c Core/Src/console_reply.c \
   tests/console/test_console.c -o "$work/console"
 "$work/console"
 echo '=== Console command matching and SYNC dispatch gate tests ==='

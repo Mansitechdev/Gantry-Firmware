@@ -3,15 +3,15 @@
 
 typedef enum {
     ID_Unknown, ID_Blocked,
-#define TEST_ID(id, name, early, predicate, help) ID_##id,
+#define TEST_ID(id, name, key, early, predicate, help) ID_##id,
     CONSOLE_COMMAND_LIST(TEST_ID)
 #undef TEST_ID
 } test_id_t;
 static test_id_t called;
 static unsigned passes;
-#define TEST_HANDLER(id, name, early, predicate, help) \
-    static void Handle##id(const char *cmd, const console_command_args_t *args) \
-    { (void)cmd; (void)args; called = ID_##id; }
+#define TEST_HANDLER(id, name, key, early, predicate, help) \
+    static console_error_t Handle##id(const char *cmd, const console_command_args_t *args) \
+    { (void)cmd; (void)args; called = ID_##id; return CONSOLE_OK; }
 CONSOLE_COMMAND_LIST(TEST_HANDLER)
 #undef TEST_HANDLER
 
@@ -109,8 +109,11 @@ int main(void)
     assert(CONSOLE_COMMAND_COUNT == 28U);
     for (size_t i = 0; i < CONSOLE_COMMAND_COUNT; ++i) {
         assert(console_command_table[i].name[0] && console_command_table[i].help[0]);
-        for (size_t j = i+1; j < CONSOLE_COMMAND_COUNT; ++j)
+        assert(console_command_table[i].key[0] && !strchr(console_command_table[i].key, ' '));
+        for (size_t j = i+1; j < CONSOLE_COMMAND_COUNT; ++j) {
             assert(strcmp(console_command_table[i].name,console_command_table[j].name)!=0);
+            assert(strcmp(console_command_table[i].key,console_command_table[j].key)!=0);
+        }
     }
     ++passes;
     printf("Command registry Results: %u passed, 0 failed\n", passes);

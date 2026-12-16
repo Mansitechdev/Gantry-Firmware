@@ -2,6 +2,7 @@
 #define CONSOLE_COMMANDS_H
 
 #include <stdint.h>
+#include "console_errors.h"
 
 /* Existing command dispatcher, called in main-loop context. */
 void Console_HandleCommand(const char *cmd);
@@ -9,7 +10,7 @@ void Console_HandleCommand(const char *cmd);
 uint8_t Console_ActiveCspMask(void);
 /* Existing diagnostic and legacy failure hooks. */
 void TimingLog_TryRecordCurrentCycle(void);
-void TimingLog_DumpUART(void);
+console_error_t TimingLog_DumpUART(void);
 void Stage2b_HandleFailure(void);
 
 #endif

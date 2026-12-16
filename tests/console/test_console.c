@@ -1,3 +1,4 @@
+#include "console_reply.h"
 #include "console.h"
 #include "app_config.h"
 #include <assert.h>
@@ -114,7 +115,7 @@ int main(void)
     feed(full, 0);
     feed("\n", 0);
     drain();
-    pass("64-byte command rejected", commands == 5 && strcmp(output, "ERR COMMAND TOO LONG\r\n") == 0);
+    pass("64-byte command rejected", commands == 5 && strcmp(output, "ERR command 13 command too long\r\n") == 0);
 
     feed("csp x 30\r", 0);
     Console_ClearCancel();
@@ -203,6 +204,35 @@ int main(void)
     echo_timeout = false;
     pass("Echo timeout cannot block accepted command", commands == previous_commands + 1 &&
          strcmp(last, "status") == 0 && transcript_used == 0);
+
+    /* Actual production reply formatter, not a simulated formatter. */
+    reset_transcript();
+    Console_Reply("status", CONSOLE_OK);
+    pass("One terminal success line", strcmp(transcript,"OK status\r\n")==0);
+    reset_transcript();
+    Console_Reply("csp", CONSOLE_ERR_STOP);
+    pass("One terminal stop error", strcmp(transcript,"ERR csp 10 stop not verified\r\n")==0);
+    reset_transcript();
+    Console_Reply("command", CONSOLE_ERR_UNKNOWN);
+    pass("Unknown command terminal error", strcmp(transcript,"ERR command 1 unknown command\r\n")==0);
+    reset_transcript();
+    Console_Reply("command", CONSOLE_ERR_SYNC_ACTIVE);
+    pass("SYNC gate terminal error", strcmp(transcript,"ERR command 3 SYNC gate refused\r\n")==0);
+    reset_transcript();
+    Console_Reply("move_xz", CONSOLE_ERR_COMM);
+    pass("Motion communication terminal error", strcmp(transcript,"ERR move_xz 5 communication error\r\n")==0);
+    reset_transcript();
+    Console_Reply("log_dump", CONSOLE_ERR_READ);
+    pass("Incomplete diagnostic terminal error", strcmp(transcript,"ERR log_dump 11 diagnostic data incomplete\r\n")==0);
+    reset_transcript();
+    Console_Reply("csp", CONSOLE_ERR_CANCELLED);
+    pass("Cancellation terminal error", strcmp(transcript,"ERR csp 16 CSP cancelled\r\n")==0);
+    reset_transcript();
+    Console_Reply("csp", CONSOLE_ERR_CSP_START);
+    pass("Startup terminal error", strcmp(transcript,"ERR csp 17 CSP startup refused\r\n")==0);
+    reset_transcript();
+    Console_Reply("command", (console_error_t)99);
+    pass("Invalid result fails closed", strcmp(transcript,"ERR command 15 internal result error\r\n")==0);
 
     printf("UART console Results: %u passed, 0 failed\n", passes);
     return 0;

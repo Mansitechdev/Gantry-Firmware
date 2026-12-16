@@ -34,3 +34,15 @@ clean: clean-refactor-app_diagnostics
 clean-refactor-app_diagnostics:
 	-$(RM) ./Core/Src/app_diagnostics.o ./Core/Src/app_diagnostics.d ./Core/Src/app_diagnostics.su ./Core/Src/app_diagnostics.cyclo
 endif
+
+# Structured reply module; skip once CubeIDE includes it.
+ifeq ($(filter %/console_reply.o,$(OBJS)),)
+USER_OBJS += ./Core/Src/console_reply.o
+ifneq ($(MAKECMDGOALS),clean)
+-include ./Core/Src/console_reply.d
+endif
+clean: clean-refactor-console_reply
+.PHONY: clean-refactor-console_reply
+clean-refactor-console_reply:
+	-$(RM) ./Core/Src/console_reply.o ./Core/Src/console_reply.d ./Core/Src/console_reply.su ./Core/Src/console_reply.cyclo
+endif

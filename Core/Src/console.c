@@ -1,5 +1,6 @@
 /* UART console transport and command buffering; application handlers remain separate. */
 #include "console.h"
+#include "console_reply.h"
 #include "app_config.h"
 #include <string.h>
 
@@ -86,7 +87,10 @@ void Console_Process(void)
         return; /* Let the main loop service CAN between short echo writes. */
     }
 
-    if (console_overflow) Console_Print("ERR COMMAND TOO LONG\r\n");
+    if (console_overflow) {
+        Console_Print("DETAIL ERR COMMAND TOO LONG\r\n");
+        Console_Reply("command",CONSOLE_ERR_TOO_LONG);
+    }
     else Console_HandleCommand(console_buffer);
     console_overflow=false;
     console_index = 0U;
