@@ -67,6 +67,10 @@
 #define CANOPEN_SYNC_DEFAULT_MS 20U         /* Idle/legacy scheduler period, ms. */
 
 /* Buffer sizes. Existing sizes kept exactly. */
+/* Best-effort UART echo: one short main-loop write per pass. */
+#define CONSOLE_ECHO_RING_SIZE 128U /* Bytes; one slot reserved. */
+#define CONSOLE_ECHO_BATCH_SIZE 8U  /* Bytes per main-loop pass. */
+#define CONSOLE_ECHO_TIMEOUT_MS 2U  /* Maximum HAL echo TX wait, ms. */
 #define CAN_DRIVER_RX_RING_SIZE 64U       /* RX frames. */
 #define CAN_DRIVER_SDO_RING_SIZE 16U      /* SDO reply frames. */
 #define TIMING_LOG_CAPACITY 2048U        /* Cycle records. */

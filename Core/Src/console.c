@@ -1,5 +1,6 @@
 /* UART console transport and command buffering; application handlers remain separate. */
 #include "console.h"
+#include "app_config.h"
 #include <string.h>
 
 extern UART_HandleTypeDef huart3;
@@ -11,6 +12,51 @@ static volatile bool console_command_ready = false;
 static volatile bool console_overflow = false;
 static volatile bool console_skip_lf;
 static volatile bool csp_cancel_requested;
+
+/* Single producer (UART RX ISR), single consumer (main loop).
+ * Echo is best-effort and must never affect parsing or cancellation. */
+static volatile uint8_t echo_ring[CONSOLE_ECHO_RING_SIZE];
+static volatile uint32_t echo_head, echo_tail;
+
+static void Console_QueueEcho(char c)
+{
+    uint32_t head = echo_head;
+    uint32_t next = (head + 1U) % CONSOLE_ECHO_RING_SIZE;
+    if (next == echo_tail) return; /* Echo only: discard on overflow. */
+    echo_ring[head] = (uint8_t)c;
+    echo_head = next;
+}
+
+static void Console_QueueNewline(void)
+{
+    uint32_t head = echo_head;
+    uint32_t next = (head + 1U) % CONSOLE_ECHO_RING_SIZE;
+    uint32_t end = (next + 1U) % CONSOLE_ECHO_RING_SIZE;
+    uint32_t tail = echo_tail;
+    if (next == tail || end == tail) return; /* Never enqueue half a CRLF. */
+    echo_ring[head] = '\r';
+    echo_ring[next] = '\n';
+    echo_head = end;
+}
+
+/* Called only by Console_Process, never from an interrupt or CSP loop.
+ * Reserve nothing in the UART after returning; a failed echo write is
+ * discarded rather than retried or allowed to block a command indefinitely. */
+static void Console_FlushEcho(void)
+{
+    uint8_t bytes[CONSOLE_ECHO_BATCH_SIZE];
+    uint16_t count = 0U;
+    uint32_t tail = echo_tail;
+    uint32_t head = echo_head;
+    while (tail != head && count < sizeof(bytes)) {
+        bytes[count++] = echo_ring[tail];
+        tail = (tail + 1U) % CONSOLE_ECHO_RING_SIZE;
+    }
+    echo_tail = tail;
+    if (count != 0U)
+        (void)HAL_UART_Transmit(&huart3, bytes, count, CONSOLE_ECHO_TIMEOUT_MS);
+}
+
 
 void Console_Init(void)
 {
@@ -34,9 +80,10 @@ void Console_Print(const char *msg)
 
 void Console_Process(void)
 {
-    if (!console_command_ready)
+    Console_FlushEcho();
+    if (!console_command_ready || echo_tail != echo_head)
     {
-        return;
+        return; /* Let the main loop service CAN between short echo writes. */
     }
 
     if (console_overflow) Console_Print("ERR COMMAND TOO LONG\r\n");
@@ -59,6 +106,7 @@ void Console_OnRxComplete(UART_HandleTypeDef *huart, uint8_t csp_active_mask)
         else if ((c == '\r') || (c == '\n'))
         {
             console_skip_lf=(c=='\r');
+            if (!console_command_ready) Console_QueueNewline();
             if ((console_index > 0U || console_overflow) &&
                 (!console_command_ready))
             {
@@ -73,6 +121,7 @@ void Console_OnRxComplete(UART_HandleTypeDef *huart, uint8_t csp_active_mask)
                 (sizeof(console_buffer) - 1U))
             {
                 console_buffer[console_index++] = c;
+                Console_QueueEcho(c);
             }
             else
             {
