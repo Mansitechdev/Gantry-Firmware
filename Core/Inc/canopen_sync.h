@@ -4,12 +4,11 @@
 #include "main.h"
 #include <stdint.h>
 #include <stdbool.h>
+#include "app_config.h"
 
 /* Standard CANopen SYNC COB-ID */
 #define CANOPEN_SYNC_COB_ID        0x080U
 
-/* Initial Stage 2b test period */
-#define CANOPEN_SYNC_DEFAULT_MS    20U
 
 typedef struct
 {

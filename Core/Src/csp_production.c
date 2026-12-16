@@ -1,4 +1,5 @@
 #include "csp_production.h"
+#include "app_config.h"
 #include "csp_config.h"
 #include "csp_exchange.h"
 #include "canopen_sync.h"
@@ -14,10 +15,6 @@
 
 extern axis_t axis_x, axis_z;
 static axis_t *const axes[2] = { &axis_x, &axis_z };
-#define CSP_FEEDBACK_MAX_AGE_MS 20U
-#define CSP_FOLLOW_MAX 20U
-#define CSP_AXIS_ERROR_MAX 10U
-#define CSP_POLL_ITERATIONS_MAX 1000000U
 
 static bool delta_token(const char **p, int32_t *delta)
 {

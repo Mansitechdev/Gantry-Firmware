@@ -3,8 +3,8 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "app_config.h"
 
-#define TIMING_LOG_CAPACITY 2048U
 #define TIMING_LOG_TARGET_X 1U
 #define TIMING_LOG_TARGET_Z 2U
 

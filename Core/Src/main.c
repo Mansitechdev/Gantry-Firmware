@@ -1,4 +1,3 @@
-#include "csp_config.h"
 /* USER CODE BEGIN Header */
 /**
   ******************************************************************************
@@ -23,6 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "app_config.h"
 
 #include "can_driver.h"
 #include "canopen_sdo.h"
@@ -77,12 +77,6 @@
 #define X2_NODE_ID_ARM_MAGIC        0x58324E44UL  /* "X2ND" */
 #define X2_NODE_ID_CURRENT          AXIS_X2_CURRENT_NODE_ID
 #define X2_NODE_ID_TARGET           AXIS_X2_EXPECTED_NODE_ID
-#define SYNC_GROUP_HEARTBEAT_TIMEOUT_MS   1500U
-#define SYNC_GROUP_FEEDBACK_TIMEOUT_MS     500U
-/* Drives produce heartbeats every 10 s (0x1017 = 10000, Week 12/13 bench).
- * Console/arming freshness must exceed 2.5 periods, or ref/arm refuse and an
- * armed axis is faulted between heartbeats. */
-#define CONSOLE_HEARTBEAT_TIMEOUT_MS    25000U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -143,8 +137,8 @@ uint32_t TxMailbox;
  * Physical Z axis = CANopen Node 3
  */
 
-axis_t axis_x = AXIS_INIT(1U);
-axis_t axis_z = AXIS_INIT(3U);
+axis_t axis_x = AXIS_INIT(APP_X_NODE_ID);
+axis_t axis_z = AXIS_INIT(APP_Z_NODE_ID);
 
 sync_group_t sync_group;
 
@@ -1030,11 +1024,11 @@ static bool Console_ReadDrive(axis_t *a, int32_t *position, int32_t *velocity)
 {
     uint16_t sw=0U; uint8_t mode=0U; uint32_t sub=0U, pos=0U, vel=0U;
     uint32_t epoch=boot_epoch;
-    if (CANopen_ReadStatusword(a->node_id,&sw,200U)!=HAL_OK ||
-        CANopen_ReadU8(a->node_id,0x6061U,0U,&mode,200U)!=HAL_OK ||
-        CANopen_ReadU32(a->node_id,0x3202U,0U,&sub,200U)!=HAL_OK ||
-        CANopen_ReadU32(a->node_id,0x6064U,0U,&pos,200U)!=HAL_OK ||
-        CANopen_ReadU32(a->node_id,0x606CU,0U,&vel,200U)!=HAL_OK) return false;
+    if (CANopen_ReadStatusword(a->node_id,&sw,CONSOLE_DRIVE_READ_TIMEOUT_MS)!=HAL_OK ||
+        CANopen_ReadU8(a->node_id,0x6061U,0U,&mode,CONSOLE_DRIVE_READ_TIMEOUT_MS)!=HAL_OK ||
+        CANopen_ReadU32(a->node_id,0x3202U,0U,&sub,CONSOLE_DRIVE_READ_TIMEOUT_MS)!=HAL_OK ||
+        CANopen_ReadU32(a->node_id,0x6064U,0U,&pos,CONSOLE_DRIVE_READ_TIMEOUT_MS)!=HAL_OK ||
+        CANopen_ReadU32(a->node_id,0x606CU,0U,&vel,CONSOLE_DRIVE_READ_TIMEOUT_MS)!=HAL_OK) return false;
     CAN_Driver_ServiceRx();
     if (epoch!=boot_epoch) return false;
     a->statusword=sw; a->cia402_state=CIA402_DecodeState(sw);
@@ -1333,7 +1327,7 @@ void Console_HandleCommand(const char *cmd)
                 CANopen_NMT_Send(a->node_id,pre?CANOPEN_NMT_PRE_OPERATIONAL:CANOPEN_NMT_START)==HAL_OK;
             if (ok) { uint32_t start=HAL_GetTick();
                 do { CAN_Driver_ServiceRx(); if (a->nmt_state==(pre?0x7FU:0x05U) && Console_HbFresh(a)) break; HAL_Delay(1U); }
-                while ((uint32_t)(HAL_GetTick()-start)<1500U);
+                while ((uint32_t)(HAL_GetTick()-start)<CONSOLE_NMT_WAIT_MS);
                 ok=a->nmt_state==(pre?0x7FU:0x05U) && Console_HbFresh(a); }
             snprintf(msg,sizeof(msg),"NMT | node=%u result=%u state=0x%02X\r\n",a->node_id,ok?0U:1U,a->nmt_state); Console_Print(msg);
         } return;
@@ -1457,7 +1451,7 @@ void Console_HandleCommand(const char *cmd)
     /* Read the actual RPDO and TPDO maps rather than trusting default layouts. */
     if (strcmp(cmd, "pdo map x") == 0 || strcmp(cmd, "pdo map z") == 0)
     {
-        const uint8_t node = (cmd[8] == 'x') ? 1U : 3U;
+        const uint8_t node = (cmd[8] == 'x') ? APP_X_NODE_ID : APP_Z_NODE_ID;
         char msg[128];
         for (uint8_t kind = 0U; kind < 4U; ++kind)
         {
@@ -1714,7 +1708,7 @@ void Console_HandleCommand(const char *cmd)
         }
         motion_xz_report_t r;
         motion_result_t outcome = Motion_ProfilePositionXZ((int32_t)dx, (int32_t)dz,
-            MOTION_LAB_MAX_VELOCITY, 5000U, &r);
+            MOTION_LAB_MAX_VELOCITY, PP_MOVE_TIMEOUT_FLOOR_MS, &r);
         char result_msg[280];
         int n = snprintf(result_msg, sizeof(result_msg),
             "XZ EXPERIMENT | result=%d stage=%u HAL=%d X=%ld/%ld Z=%ld/%ld "
@@ -1788,8 +1782,8 @@ void Console_HandleCommand(const char *cmd)
         /* Timeout from distance (same formula as move xz): |d|/v + 2 s, floor 5 s. */
         uint32_t move_abs = (uint32_t)(parsed_delta < 0L ? -parsed_delta : parsed_delta);
         uint32_t move_timeout_ms = (move_abs * 1000U + MOTION_LAB_MAX_VELOCITY - 1U) /
-                                   MOTION_LAB_MAX_VELOCITY + 2000U;
-        if (move_timeout_ms < 5000U) move_timeout_ms = 5000U;
+                                   MOTION_LAB_MAX_VELOCITY + PP_MOVE_TIMEOUT_MARGIN_MS;
+        if (move_timeout_ms < PP_MOVE_TIMEOUT_FLOOR_MS) move_timeout_ms = PP_MOVE_TIMEOUT_FLOOR_MS;
         result = Motion_ProfilePosition(axis, target_position,
                                         MOTION_LAB_MAX_VELOCITY, move_timeout_ms);
         axis->safety_gate_ok = false;
@@ -1844,8 +1838,8 @@ void CAN_Driver_ServiceRx(void)
     }
     while (budget-- && CAN_Driver_PopRxTimestamped(&f)) {
         if (f.header.IDE==CAN_ID_STD && f.header.RTR==CAN_RTR_DATA && f.header.DLC==1U &&
-            (f.header.StdId==0x701U || f.header.StdId==0x703U)) {
-            unsigned i=f.header.StdId==0x701U?0U:1U; axis_t *a=i?&axis_z:&axis_x;
+            (f.header.StdId==APP_HEARTBEAT_COB_ID(APP_X_NODE_ID) || f.header.StdId==APP_HEARTBEAT_COB_ID(APP_Z_NODE_ID))) {
+            unsigned i=f.header.StdId==APP_HEARTBEAT_COB_ID(APP_X_NODE_ID)?0U:1U; axis_t *a=i?&axis_z:&axis_x;
             a->heartbeat_last_seen_ms=f.rx_tick_ms; a->nmt_state=f.data[0];
             if (f.data[0]!=0x05U) Console_SetVerifiedPdoMode(PDO_MODE_UNKNOWN);
             if (f.data[0]==0U) {

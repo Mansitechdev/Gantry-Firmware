@@ -1,4 +1,5 @@
-#include "csp_config.h"
+#include "app_config.h"
+#include "axis.h"
 #include "canopen_sync.h"
 #include "can_driver.h"
 
@@ -168,7 +169,7 @@ HAL_StatusTypeDef CANopen_SYNC_QueueTarget(uint8_t axis_bit, int32_t position,
         return HAL_BUSY;
     }
     CAN_TxHeaderTypeDef h = {0};
-    h.StdId = axis_bit == 1U ? 0x301U : 0x303U;
+    h.StdId = axis_bit == 1U ? AXIS_RPDO2_COB_ID(APP_X_NODE_ID) : AXIS_RPDO2_COB_ID(APP_Z_NODE_ID);
     h.IDE = CAN_ID_STD; h.RTR = CAN_RTR_DATA; h.DLC = 8U;
     uint8_t data[8];
     for (unsigned i = 0; i < 4U; ++i) {
@@ -197,10 +198,10 @@ bool CANopen_SYNC_GateAllowsTx(const CAN_TxHeaderTypeDef *h, const uint8_t *d)
 {
     if (!sync_state.target_gated || !sync_state.enabled) return true;
     if (h->StdId == CANOPEN_SYNC_COB_ID) return sync_submission;
-    if ((h->StdId == 0x301U && target_submission == 1U) ||
-        (h->StdId == 0x303U && target_submission == 2U)) return true;
+    if ((h->StdId == AXIS_RPDO2_COB_ID(APP_X_NODE_ID) && target_submission == 1U) ||
+        (h->StdId == AXIS_RPDO2_COB_ID(APP_Z_NODE_ID) && target_submission == 2U)) return true;
     /* This is called ONLY after the existing R2 policy approves the stop. */
-    if ((h->StdId == 0x201U || h->StdId == 0x203U) && h->DLC == 7U) {
+    if ((h->StdId == AXIS_RPDO1_COB_ID(APP_X_NODE_ID) || h->StdId == AXIS_RPDO1_COB_ID(APP_Z_NODE_ID)) && h->DLC == 7U) {
         uint16_t cw = (uint16_t)d[0] | ((uint16_t)d[1] << 8);
         if (cw == 0x0002U || cw == 0x0006U || cw == 0x010FU) {
             FailGated();

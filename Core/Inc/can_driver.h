@@ -4,7 +4,7 @@
 #include "stm32f7xx_hal.h"
 #include <stdbool.h>
 #include <stdint.h>
-#define CAN_DRIVER_RX_RING_SIZE 64U
+#include "app_config.h"
 
 typedef struct
 {

@@ -1,4 +1,5 @@
 #include "can_driver.h"
+#include "app_config.h"
 #include "axis.h"
 #include "motion_control.h"
 #include "lab_motion_limits.h"
@@ -58,7 +59,6 @@ static volatile uint32_t rx_dropped_count = 0U;
 
 static can_driver_rx_frame_t rx_ring[CAN_DRIVER_RX_RING_SIZE];
 
-#define CAN_DRIVER_SDO_RING_SIZE 16U
 
 static can_driver_rx_frame_t sdo_ring[CAN_DRIVER_SDO_RING_SIZE];
 static volatile uint32_t sdo_head = 0U;
@@ -283,24 +283,24 @@ static bool CAN_Driver_IsAllowed(const CAN_TxHeaderTypeDef *h, const uint8_t *d)
     if (id == CANOPEN_SYNC_COB_ID)
         return h->DLC == 0U && CANopen_SYNC_IsEnabled() &&
                !CANopen_SYNC_HasTxFault() && !CANopen_SYNC_GetState()->tx_pending;
-    if (id == 0x601U || id == 0x603U) {
+    if (id == APP_SDO_REQUEST_COB_ID(APP_X_NODE_ID) || id == APP_SDO_REQUEST_COB_ID(APP_Z_NODE_ID)) {
         if (h->DLC != 8U) return false;
         /* R1: expedited SDO upload only. */
         if (d[0] == 0x40U) return CAN_Driver_LE32(d + 4) == 0U;
-        return CAN_Driver_ConfigAllowed(id == 0x601U ? &axis_x : &axis_z, d);
+        return CAN_Driver_ConfigAllowed(id == APP_SDO_REQUEST_COB_ID(APP_X_NODE_ID) ? &axis_x : &axis_z, d);
     }
     /* R3: addressed start/pre-op, never broadcast or reset. Do not remove
      * the PDO stopping path by entering pre-op with a live power stage. */
     if (id == 0U) {
-        if (h->DLC != 2U || (d[1] != 1U && d[1] != 3U)) return false;
-        const axis_t *a = d[1] == 1U ? &axis_x : &axis_z;
+        if (h->DLC != 2U || (d[1] != APP_X_NODE_ID && d[1] != APP_Z_NODE_ID)) return false;
+        const axis_t *a = d[1] == APP_X_NODE_ID ? &axis_x : &axis_z;
         if (d[0] == 0x01U) return true;
         return d[0] == 0x80U && CAN_Driver_PowerStageOff(a) &&
                Motion_GetAuthState(a) == MOTION_AUTH_DISABLED && !a->safety_gate_ok;
     }
     const axis_t *a = NULL;
-    if (id == 0x201U || id == 0x301U) a = &axis_x;
-    else if (id == 0x203U || id == 0x303U) a = &axis_z;
+    if (id == AXIS_RPDO1_COB_ID(APP_X_NODE_ID) || id == AXIS_RPDO2_COB_ID(APP_X_NODE_ID)) a = &axis_x;
+    else if (id == AXIS_RPDO1_COB_ID(APP_Z_NODE_ID) || id == AXIS_RPDO2_COB_ID(APP_Z_NODE_ID)) a = &axis_z;
     else return false;
     motion_auth_state_t auth = Motion_GetAuthState(a);
     if (id == a->rpdo1_cob_id && h->DLC == 7U) {
@@ -425,7 +425,7 @@ HAL_StatusTypeDef CAN_Driver_Transmit(
             return status;
         }
         /* Iteration cap is a secondary escape if SysTick is not advancing. */
-        if (!may_wait || (uint32_t)(HAL_GetTick() - start) >= 2U || ++attempts >= 100000U) {
+        if (!may_wait || (uint32_t)(HAL_GetTick() - start) >= CAN_DRIVER_TX_WAIT_MS || ++attempts >= 100000U) {
             status = may_wait ? HAL_TIMEOUT : HAL_BUSY;
             CAN_Driver_RecordTxFailure(hcan, tx_header, free_mb, true, status);
             __set_PRIMASK(primask);

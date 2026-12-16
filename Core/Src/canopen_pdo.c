@@ -1,4 +1,5 @@
 #include "canopen_pdo.h"
+#include "app_config.h"
 #include "can_driver.h"
 #include "canopen_sdo.h"
 #include "canopen_nmt.h"
@@ -118,7 +119,7 @@ HAL_StatusTypeDef CANopen_RequestQuickStopChecked(
     if (axis == NULL)
         return HAL_ERROR;
 
-    if (axis->node_id != 1U && axis->node_id != 3U)
+    if (axis->node_id != APP_X_NODE_ID && axis->node_id != APP_Z_NODE_ID)
         return HAL_ERROR;
 
     /* Read the actual operating mode from the drive. */

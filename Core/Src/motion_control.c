@@ -811,7 +811,7 @@ motion_result_t Motion_ProfilePositionXZ(
     bool started = false;
     motion_result_t result = MOTION_RESULT_COMM_ERROR;
     if (velocity == 0U || velocity > MOTION_LAB_MAX_VELOCITY ||
-        timeout_ms < 100U || timeout_ms > 30000U ||
+        timeout_ms < 100U || timeout_ms > PP_XZ_MAX_TIMEOUT_MS ||
         dx == 0 || dz == 0 ||
         (int64_t)dx < -(int64_t)MOTION_LAB_MAX_DELTA ||
         (int64_t)dx > (int64_t)MOTION_LAB_MAX_DELTA ||
@@ -822,8 +822,8 @@ motion_result_t Motion_ProfilePositionXZ(
      * The caller's timeout is a floor; the estimate is bounded to 30 s. */
     uint64_t ax = dx < 0 ? (uint64_t)(-(int64_t)dx) : (uint64_t)dx;
     uint64_t az = dz < 0 ? (uint64_t)(-(int64_t)dz) : (uint64_t)dz;
-    uint64_t travel_ms = ((ax > az ? ax : az) * 1000U + velocity - 1U) / velocity + 2000U;
-    if (travel_ms > 30000U) return result;
+    uint64_t travel_ms = ((ax > az ? ax : az) * 1000U + velocity - 1U) / velocity + PP_MOVE_TIMEOUT_MARGIN_MS;
+    if (travel_ms > PP_XZ_MAX_TIMEOUT_MS) return result;
     if (timeout_ms < travel_ms) timeout_ms = (uint32_t)travel_ms;
     report->stage = 1U;
     /* Complete BOTH preflights before touching either RPDO. Refuse on

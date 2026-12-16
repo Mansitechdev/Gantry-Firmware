@@ -3,9 +3,8 @@
 
 #include "csp.h"
 #include "axis.h"
+#include "app_config.h"
 
-/* Provisional software startup budget, NOT a safety-rated stop deadline. */
-#define CSP_STARTUP_REVIEW_BUDGET_MS 1000U
 
 /* Bench adapter. The application owns the physical clearance, drive enable,
  * session epoch and emergency-stop procedure. Software is not safety-rated. */
@@ -39,7 +38,6 @@ csp_production_report_t CspProduction_Run(uint8_t mask,
 csp_production_report_t CspProduction_PrepareAndRun(uint8_t mask,
     const int32_t delta[2], const csp_production_hooks_t *hooks);
 /* Read-only shutdown observation; cooperative budget, not a safety deadline. */
-#define CSP_STOP_REVIEW_BUDGET_MS 1000U
 typedef struct {
     uint8_t observed_mask, read_mask;
     uint32_t elapsed_ms, attempts[2];

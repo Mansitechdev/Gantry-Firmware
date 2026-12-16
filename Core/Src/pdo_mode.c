@@ -1,4 +1,5 @@
 #include "pdo_mode.h"
+#include "app_config.h"
 #include "csp_config.h"
 #include "can_driver.h"
 #include "canopen_sdo.h"
@@ -7,12 +8,6 @@
 #include "motion_control.h"
 #include <stddef.h>
 
-#define PDO_TIMEOUT_MS 300U
-/* Drives send heartbeats every 10 s (0x1017 = 10000) and nmt_state is only
- * updated from heartbeats, so freshness and NMT-transition waits must cover
- * more than one heartbeat period. */
-#define HB_FRESH_MS 25000U
-#define NMT_TIMEOUT_MS 25000U
 static const uint16_t comm[4] = {0x1400U,0x1401U,0x1800U,0x1801U};
 static const uint16_t map[4] = {0x1600U,0x1601U,0x1A00U,0x1A01U};
 static const uint8_t map_count[4] = {3U,2U,2U,1U};
@@ -188,7 +183,7 @@ static bool valid_args(axis_t *x, axis_t *z, pdo_mode_t mode,
 {
     if (d==NULL) return false;
     *d=(pdo_mode_diag_t){0};
-    return x!=NULL && z!=NULL && x!=z && x->node_id==1U && z->node_id==3U && epoch!=NULL &&
+    return x!=NULL && z!=NULL && x!=z && x->node_id==APP_X_NODE_ID && z->node_id==APP_Z_NODE_ID && epoch!=NULL &&
         (mode==PDO_MODE_PP || mode==PDO_MODE_CSP);
 }
 bool PdoMode_Verify(axis_t *x, axis_t *z, pdo_mode_t mode,

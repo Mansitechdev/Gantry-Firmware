@@ -4,12 +4,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "cia402.h"
+#include "app_config.h"
 
-#define AXIS_X1_EXPECTED_NODE_ID   1U
-#define AXIS_X2_EXPECTED_NODE_ID   2U
 #define AXIS_STAGE2A_CONFIGURED    0U
-/* Physical bench state right now */
-#define AXIS_X2_CURRENT_NODE_ID    1U
 
 #define AXIS_RPDO1_COB_ID(node_id) (0x200U + (node_id))
 #define AXIS_TPDO1_COB_ID(node_id) (0x180U + (node_id))

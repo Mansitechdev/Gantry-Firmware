@@ -1,10 +1,6 @@
 #include "csp_exchange.h"
+#include "app_config.h"
 #include <stddef.h>
-/* Conservative host-model budgets, not validated scheduler deadlines.
- * Actual scheduler must separately enforce target-before-SYNC. */
-#define CX_TARGET_BUDGET_MS 8U
-#define CX_SYNC_BUDGET_MS 12U
-#define CX_FEEDBACK_BUDGET_MS 8U
 static bool fail(cx_state_t *s) { if (s) s->stage=CX_FAILED; return false; }
 static uint8_t first(uint8_t mask) { return (mask & 1U) ? 1U : 2U; }
 bool Cx_Begin(cx_state_t *s, uint8_t mask, uint32_t previous_cycle, uint32_t now)

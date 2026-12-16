@@ -3,12 +3,11 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "app_config.h"
 
 /* Desk-only trajectory/feedback primitives. No CAN writes or drive control. */
 #define CSP_AXIS_X 1U
 #define CSP_AXIS_Z 2U
-#define CSP_SCALE 10U
-#define CSP_STEP_MAX_TENTHS 3U
 
 typedef struct {
     int32_t start, minimum, maximum, delta;
