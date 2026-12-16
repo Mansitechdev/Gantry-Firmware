@@ -1,3 +1,4 @@
+#include "csp_config.h"
 /* USER CODE BEGIN Header */
 /**
   ******************************************************************************
@@ -1417,20 +1418,21 @@ void Console_HandleCommand(const char *cmd)
                                                        &sw, 500U) == HAL_OK;
             const int8_t exponent = (int8_t)period_index_raw;
             const bool csp_supported = ok_modes && (supported & (1UL << 7)) != 0U;
-            const bool period_10ms = ok_units && ok_index &&
-                                     period_units == 10U && exponent == -3;
-            char message[400];
+            const bool period_match = ok_units && ok_index &&
+                                     period_units == CSP_CYCLE_PERIOD_MS && exponent == -3;
+            char message[448];
             int length = snprintf(message, sizeof(message),
                 "CSP INSPECT | axis=%s node=%u modes_ok=%u supported=0x%08lX "
                 "csp_bit7=%u period_ok=%u period_units=%u period_exp=%d "
-                "period_10ms=%u sync_ok=%u sync_us=%lu follow_ok=%u follow_window=%lu "
+                "expected_ms=%u period_match=%u sync_ok=%u sync_us=%lu follow_ok=%u follow_window=%lu "
                 "mode_ok=%u mode=%d sw_ok=%u sw=0x%04X "
                 "pos_ok=%u actual=%ld target_ok=%u stored=%ld "
                 "nmt=0x%02X NO_WRITE NO_ENABLE NO_MOTION\r\n",
                 label, (unsigned)axis->node_id,
                 (unsigned)ok_modes, (unsigned long)supported,
                 (unsigned)csp_supported, (unsigned)(ok_units && ok_index),
-                (unsigned)period_units, (int)exponent, (unsigned)period_10ms,
+                (unsigned)period_units, (int)exponent,
+                (unsigned)CSP_CYCLE_PERIOD_MS, (unsigned)period_match,
                 (unsigned)ok_sync,(unsigned long)sync_us, (unsigned)ok_follow, (unsigned long)following_window,
                 (unsigned)ok_mode, (int)(int8_t)mode_display_raw,
                 (unsigned)ok_sw, (unsigned)sw,
