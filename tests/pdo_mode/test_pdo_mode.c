@@ -277,6 +277,31 @@ int main(void) {
         config(PDO_MODE_CSP,&d) &&
         verify(PDO_MODE_CSP,&d));
 #endif
+
+    setup();
+    fail_write=true;
+    verdict("Write failure closes both configuration scopes",
+        !config(PDO_MODE_CSP,&d) &&
+        !axis_x.config_write_active &&
+        !axis_z.config_write_active &&
+        !test_system_armed);
+
+    setup();
+    mismatch_write=true;
+    verdict("Readback failure closes both configuration scopes",
+        !config(PDO_MODE_CSP,&d) &&
+        !axis_x.config_write_active &&
+        !axis_z.config_write_active &&
+        !test_system_armed);
+
+    setup();
+    reboot_write=true;
+    verdict("Drive reboot closes both configuration scopes",
+        !config(PDO_MODE_CSP,&d) &&
+        !axis_x.config_write_active &&
+        !axis_z.config_write_active &&
+        !test_system_armed);
+
     printf("\nPDO mode Results: %u passed, %u failed\n",passes,failures);
     return failures ? 1 : 0;
 }
