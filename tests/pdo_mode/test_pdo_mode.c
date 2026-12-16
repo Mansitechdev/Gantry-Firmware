@@ -2,10 +2,23 @@
 #include <stdio.h>
 #include <string.h>
 #include "pdo_mode.h"
+#include "csp_config.h"
 #include "canopen_sdo.h"
 #include "canopen_nmt.h"
 #include "canopen_sync.h"
 #include "motion_control.h"
+
+/* Expected preceding configuration for simulated transitions. */
+#if CSP_CYCLE_PERIOD_MS == 10U
+#define TEST_PREVIOUS_PERIOD_MS 1U
+#elif CSP_CYCLE_PERIOD_MS == 5U
+#define TEST_PREVIOUS_PERIOD_MS 10U
+#elif CSP_CYCLE_PERIOD_MS == 2U
+#define TEST_PREVIOUS_PERIOD_MS 5U
+#else
+#define TEST_PREVIOUS_PERIOD_MS 2U
+#endif
+
 extern axis_t axis_x,axis_z;
 extern bool test_system_armed;
 extern motion_auth_state_t test_x_auth,test_z_auth;
@@ -76,7 +89,7 @@ HAL_StatusTypeDef CANopen_SDO_Write8Confirmed(
 
     /* Simulated interpolation period write. */
     if (idx == 0x60C2U) {
-        assert(sub == 1U && v == 10U);
+        assert(sub == 1U && v == CSP_CYCLE_PERIOD_MS);
 
         ++writes;
         events[events_n++] = 40U + i;
@@ -123,7 +136,7 @@ static void setup(void) {
     invalid_map=invalid_cob=stale=fail_nmt=fail_write=mismatch_write=reboot_write=false;
     fake_sync=(canopen_sync_state_t){0}; epoch_value=1;writes=nmts=events_n=0;
     memset(events,0,sizeof(events)); memset(types,255,sizeof(types));
-    for(unsigned i=0;i<2;i++) { axis(i)->nmt_state=5;statuswords[i]=0x0040;vel[i]=0;supported[i]=1UL<<7;period[i]=10;period_exp[i]=0xFD;sync_us[i]=10000; }
+    for(unsigned i=0;i<2;i++) { axis(i)->nmt_state=5;statuswords[i]=0x0040;vel[i]=0;supported[i]=1UL<<7;period[i]=CSP_CYCLE_PERIOD_MS;period_exp[i]=0xFD;sync_us[i]=CSP_CYCLE_PERIOD_US; }
     CAN_Driver_ServiceRx();
 }
 static void verdict(const char *s,bool b) { printf("%s: %s\n",b?"PASS":"FAIL",s); if(b) ++passes; else ++failures; }
@@ -163,16 +176,16 @@ int main(void) {
         !config(PDO_MODE_CSP,&d) && no_changes());
 
     setup();
-    period[0]=1;
-    period[1]=1;
+    period[0]=TEST_PREVIOUS_PERIOD_MS;
+    period[1]=TEST_PREVIOUS_PERIOD_MS;
     for (unsigned i=0;i<2;i++)
         for (unsigned j=1;j<4;j++) types[i][j]=1;
-    verdict("F1 read-only verification refuses 1 ms",
+    verdict("F1 read-only verification refuses previous period",
         !verify(PDO_MODE_CSP,&d) && no_changes() &&
-        d.index==0x60C2U && d.subindex==1U && d.observed==1U);
+        d.index==0x60C2U && d.subindex==1U && d.observed==TEST_PREVIOUS_PERIOD_MS);
     setup();
-    period[0]=1;
-    period[1]=1;
+    period[0]=TEST_PREVIOUS_PERIOD_MS;
+    period[1]=TEST_PREVIOUS_PERIOD_MS;
     fail_write=true;
     verdict("F1 failed period write prevents PDO transition",
             !config(PDO_MODE_CSP,&d) &&
@@ -185,8 +198,8 @@ int main(void) {
         !axis_z.config_write_active);
 
     setup();
-    period[0]=1;
-    period[1]=1;
+    period[0]=TEST_PREVIOUS_PERIOD_MS;
+    period[1]=TEST_PREVIOUS_PERIOD_MS;
     mismatch_write=true;
     verdict("F1 period mismatch prevents PDO transition",
             !config(PDO_MODE_CSP,&d) &&
@@ -198,8 +211,8 @@ int main(void) {
         !axis_z.config_write_active);
 
     setup();
-    period[0]=1;
-    period[1]=1;
+    period[0]=TEST_PREVIOUS_PERIOD_MS;
+    period[1]=TEST_PREVIOUS_PERIOD_MS;
     reboot_write=true;
     verdict("F1 period transaction rejects session change",
             !config(PDO_MODE_CSP,&d) &&
@@ -210,24 +223,24 @@ int main(void) {
         !axis_x.config_write_active &&
         !axis_z.config_write_active);
     setup();
-    period[0]=1;
-    period[1]=1;
+    period[0]=TEST_PREVIOUS_PERIOD_MS;
+    period[1]=TEST_PREVIOUS_PERIOD_MS;
     const unsigned f1_order[]={10,11,40,41,20,21,22,23,24,25,30,31};
-    verdict("F1 both periods updated to 10 ms",
+    verdict("F1 both periods updated to selected period",
         config(PDO_MODE_CSP,&d) &&
-        period[0]==10 &&
-        period[1]==10 &&
+        period[0]==CSP_CYCLE_PERIOD_MS &&
+        period[1]==CSP_CYCLE_PERIOD_MS &&
         writes==8 &&
         nmts==4 && events_n==12 &&
         memcmp(events,f1_order,sizeof(f1_order))==0 &&
         verify(PDO_MODE_CSP,&d));
 
     setup();
-    period[1]=1;
+    period[1]=TEST_PREVIOUS_PERIOD_MS;
     verdict("F1 only mismatched period updated",
         config(PDO_MODE_CSP,&d) &&
-        period[0]==10 &&
-        period[1]==10 &&
+        period[0]==CSP_CYCLE_PERIOD_MS &&
+        period[1]==CSP_CYCLE_PERIOD_MS &&
         writes==7 &&
         nmts==4 &&
         verify(PDO_MODE_CSP,&d));
