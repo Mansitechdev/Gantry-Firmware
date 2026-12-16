@@ -23,6 +23,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "app_config.h"
+#include "console.h"
 
 #include "can_driver.h"
 #include "canopen_sdo.h"
@@ -115,17 +116,10 @@ UART_HandleTypeDef huart3;
 PCD_HandleTypeDef hpcd_USB_OTG_FS;
 
 /* USER CODE BEGIN PV */
-static uint8_t console_rx_char;
-static char console_buffer[64];
-static volatile uint32_t console_index = 0U;
-static volatile bool console_command_ready = false;
-static volatile bool console_overflow = false;
 static bool motion_armed = false;
 static volatile uint8_t csp_active_mask;
-static volatile bool csp_cancel_requested;
 static bool csp_starting;
 static uint32_t csp_start_tick;
-static volatile bool console_skip_lf;
 static uint32_t last_logged_cycle = 0U;
 CAN_TxHeaderTypeDef TxHeader;
 CAN_RxHeaderTypeDef RxHeader;
@@ -160,10 +154,6 @@ static void MX_CAN1_Init(void);
 void CANopen_PrintExpectedIds(uint8_t node_id);
 
 void TimingLog_TryRecordCurrentCycle(void);
-
-void Console_Process(void);
-
-void Console_HandleCommand(const char *cmd);
 
 void Stage2b_HandleFailure(void);
 
@@ -936,7 +926,7 @@ bool Motion_IsSystemArmed(void)
     /* During the combined CSP startup, prevent additional authorization
      * after cancellation or expiry. This is a cooperative software guard,
      * not a guarantee of physical stopping within the budget. */
-    return motion_armed && (!csp_starting || (!csp_cancel_requested &&
+    return motion_armed && (!csp_starting || (!Console_CancelRequested() &&
         (CANopen_SYNC_IsEnabled() ||
          (uint32_t)(HAL_GetTick()-csp_start_tick)<CSP_STARTUP_REVIEW_BUDGET_MS)));
 }
@@ -1010,10 +1000,6 @@ static uint32_t Console_SessionEpoch(void) { return boot_epoch; }
 static const char *Console_PdoModeName(void)
 {
     return verified_pdo_mode==PDO_MODE_PP ? "PP" : verified_pdo_mode==PDO_MODE_CSP ? "CSP" : "UNKNOWN";
-}
-static void Console_Print(const char *msg)
-{
-    HAL_UART_Transmit(&huart3, (uint8_t *)msg, (uint16_t)strlen(msg), 100U);
 }
 static bool Console_HbFresh(const axis_t *a)
 {
@@ -1176,7 +1162,7 @@ static bool Console_CspSession(void *context)
 }
 static bool Console_CspCancelled(void *context)
 {
-    (void)context; return csp_cancel_requested;
+    (void)context; return Console_CancelRequested();
 }
 static bool Console_CspReadDrive(void *context, axis_t *axis, int32_t *position, int32_t *velocity)
 {
@@ -1210,7 +1196,7 @@ static void Console_CspRun(uint8_t mask, const int32_t delta[2])
         Console_Print("ERR CSP START | existing transport/log active; no enable attempted; inspect status\r\n");
         return;
     }
-    csp_cancel_requested=false;
+    Console_ClearCancel();
     csp_start_tick=HAL_GetTick();
     csp_starting=true;
     csp_active_mask=mask;
@@ -1806,20 +1792,6 @@ void Console_HandleCommand(const char *cmd)
     const char *msg = "ERR UNKNOWN COMMAND\r\n";
     HAL_UART_Transmit(&huart3, (uint8_t *)msg, strlen(msg), 100U);
 }
-void Console_Process(void)
-{
-    if (!console_command_ready)
-    {
-        return;
-    }
-
-    if (console_overflow) Console_Print("ERR COMMAND TOO LONG\r\n");
-    else Console_HandleCommand(console_buffer);
-    console_overflow=false;
-    console_index = 0U;
-    console_command_ready = false;
-
-}
 /* Shared thread-context drain. The SDO response ring remains separate. */
 void CAN_Driver_ServiceRx(void)
 {
@@ -2028,11 +2000,7 @@ int main(void)
   DWT_Init();
   TimingLog_Init();
   CANopen_SYNC_Init();
-  HAL_UART_Receive_IT(
-      &huart3,
-      &console_rx_char,
-      1U
-  );
+  Console_Init();
   SyncGroup_Init(
       &sync_group,
       &axis_x,
@@ -2403,43 +2371,7 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance == USART3)
-    {
-        char c = (char)console_rx_char;
-
-        /* A CRLF terminator is one input event, not a cancellation. */
-        if (c=='\n' && console_skip_lf) console_skip_lf=false;
-        else if (csp_active_mask) { console_skip_lf=false; csp_cancel_requested=true; }
-        else if ((c == '\r') || (c == '\n'))
-        {
-            console_skip_lf=(c=='\r');
-            if ((console_index > 0U || console_overflow) &&
-                (!console_command_ready))
-            {
-                console_buffer[console_index] = '\0';
-                console_command_ready = true;
-            }
-        }
-        else if (!console_command_ready && !console_overflow)
-        {
-            console_skip_lf=false;
-            if (console_index <
-                (sizeof(console_buffer) - 1U))
-            {
-                console_buffer[console_index++] = c;
-            }
-            else
-            {
-                console_overflow = true;
-            }
-        }
-
-        HAL_UART_Receive_IT(
-            &huart3,
-            &console_rx_char,
-            1U
-        );
-    }
+    Console_OnRxComplete(huart, csp_active_mask);
 }
 void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef *hcan)
 {

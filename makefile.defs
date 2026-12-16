@@ -1,0 +1,12 @@
+# CubeIDE extension: support existing generated build directories until they
+# are regenerated to include the new source files. Do not link objects twice.
+ifeq ($(filter %/console.o,$(OBJS)),)
+USER_OBJS += ./Core/Src/console.o
+ifneq ($(MAKECMDGOALS),clean)
+-include ./Core/Src/console.d
+endif
+clean: clean-refactor-console
+.PHONY: clean-refactor-console
+clean-refactor-console:
+	-$(RM) ./Core/Src/console.o ./Core/Src/console.d ./Core/Src/console.su ./Core/Src/console.cyclo
+endif

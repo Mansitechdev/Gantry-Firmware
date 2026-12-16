@@ -31,3 +31,8 @@ gcc "${flags[@]}" Core/Src/canopen_sync.c \
   tests/can_authorization/mocks/mock_hal.c tests/sync_gate/test_sync_gate.c \
   -o "$work/sync_gate"
 "$work/sync_gate"
+echo '=== UART console receive and cancellation tests ==='
+gcc -std=c11 -Wall -Wextra -Werror -Wundef \
+  -Itests/console/mocks -ICore/Inc Core/Src/console.c \
+  tests/console/test_console.c -o "$work/console"
+"$work/console"
