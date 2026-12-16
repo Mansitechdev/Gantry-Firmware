@@ -73,19 +73,21 @@ static bool csp_prerequisites(transaction_t *t, axis_t *a,
     if (!context_ok(t,a) || CANopen_ReadU32(a->node_id,0x6502U,0U,&supported,PDO_TIMEOUT_MS)!=HAL_OK ||
         (supported & (1UL<<7))==0U || !context_ok(t,a))
         return set_diag(t,a,0x6502U,0U,1UL<<7,supported);
-    /* Allow the known 1 ms configuration only during preflight.
-     * Final CSP verification must require 10 ms. */
+    /* Final verification requires the selected compile-time period.
+     * Retain the validated baseline configuration transition. */
     uint8_t units = 0U;
 
     if (!context_ok(t,a) ||
         CANopen_ReadU8(a->node_id,0x60C2U,1U,
                        &units,PDO_TIMEOUT_MS)!=HAL_OK ||
         !context_ok(t,a))
-        return set_diag(t,a,0x60C2U,1U,10U,UINT32_MAX);
+        return set_diag(t,a,0x60C2U,1U,CSP_CYCLE_PERIOD_MS,UINT32_MAX);
 
-    if (units != 10U &&
-        !(allow_period_update && units == 1U))
-        return set_diag(t,a,0x60C2U,1U,10U,units);
+    if (units != CSP_CYCLE_PERIOD_MS &&
+        !(allow_period_update &&
+          CSP_CYCLE_PERIOD_MS == CSP_BASELINE_PERIOD_MS &&
+          units == 1U))
+        return set_diag(t,a,0x60C2U,1U,CSP_CYCLE_PERIOD_MS,units);
 
     if (!read8_eq(t,a,0x60C2U,2U,0xFDU))
         return false;
