@@ -36,3 +36,7 @@ gcc -std=c11 -Wall -Wextra -Werror -Wundef \
   -Itests/console/mocks -ICore/Inc Core/Src/console.c \
   tests/console/test_console.c -o "$work/console"
 "$work/console"
+echo '=== Console command matching and SYNC dispatch gate tests ==='
+gcc -std=c11 -Wall -Wextra -Werror -Wundef -ICore/Inc \
+  tests/console/test_registry.c -o "$work/registry"
+"$work/registry"
