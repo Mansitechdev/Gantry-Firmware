@@ -204,7 +204,7 @@ int main(void)
     verdict("C12 target enqueue does not advance history",CANopen_SYNC_QueueTarget(1,11,30)==HAL_OK && CANopen_SYNC_GetState()->target_history_mask==0);
     CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
     verdict("C12 matching TXOK advances history",CANopen_SYNC_GetState()->target_history_mask==1 && CANopen_SYNC_GetState()->last_confirmed_target[0]==11);
-    for (unsigned i=0;i<10;i++) CANopen_SYNC_TimerTick();
+    for (unsigned i=0;i<11;i++) CANopen_SYNC_TimerTick(); /* gated start: first partial tick ignored */
     CANopen_SYNC_OnTxComplete(CAN_TX_MAILBOX0);
     target[0]=12; check("C12 next step uses confirmed target",0x301,8,target,true);
     target[0]=13; check("C12 next two unit step refused",0x301,8,target,false);
