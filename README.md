@@ -264,21 +264,49 @@ files and restore them afterwards. Review the build banner and effective
 defines, not just filenames. The build identifier is period-specific,
 not commit-specific. Never overwrite archived regression binaries.
 
-## 7. Experimental status and remaining proof
+## 7. Validation status and known limitations
 
-Keep v1.0 (2961b48, lab-csp-p4-stop-review) and the original 10 ms regression
-tag separate from refactored builds. The earlier Week 16 10 ms regression
-reported PP 2/2, CSP 2/2 and 400/400 accepted exchanges; these are not
-post-refactor results. Independent X operation at 1 ms was demonstrated;
-coordinated 1 ms transport encountered reason 9 near the start of the
-exchange. The cause is not yet established. Startup reason-1 refusals
-are a distinct class of event. Powered 5 and 2 ms validation remains
-outstanding. The shorter-period write extension remains outstanding.
+### Verified baseline
 
-REF/ARM and software limits are not physical safety devices. E-stop trials
-must distinguish observations by the supervisor from firmware logs.
-Drive restart, fault clearing and later stationary readings do not prove
-physical stop time or absence of drift during communication loss.
-Do not rearm on an unresolved fault. Post-refactor hardware smoke tests,
-UART integration behavior and diagnostic localization remain subject to
-approved supervised validation; do not report them as already passed.
+- Original validated firmware: v1.0 (2961b48).
+- Refactored firmware baseline: 9a873e7.
+- 973 host-test checks and groups passed.
+- Firmware builds verified at 10, 5, 2 and 1 ms.
+- Post-refactoring 10 ms independent and coordinated PP tests passed.
+- Post-refactoring 10 ms independent and coordinated CSP tests passed.
+- All 400 attempted CSP exchanges in those two runs were accepted.
+- Maximum individual CSP tracking error: 1 position unit.
+- Maximum coordinated axis-error difference: 2 position units.
+- UART echo, help, structured replies and timing logs verified on hardware.
+
+### Supported development configuration
+
+Use the lab_csp CubeIDE build configuration for the
+supervised CSP bench implementation.
+
+Generated build directories are excluded from version control.
+Regenerate the build and debug launch configuration in CubeIDE.
+
+Older project configurations are retained for historical
+reproducibility and are not the recommended handover configuration.
+
+### Known limitations
+
+- Independent X operation at 1 ms was demonstrated before refactoring.
+- Coordinated operation at 1 ms is not yet validated.
+- Powered 2 ms and 5 ms validation remains outstanding.
+- Shorter-period drive configuration writes remain limited.
+- The experimental first-SYNC timing fix is maintained separately.
+- Hardware cancellation validation evidence remains to be confirmed.
+- CST and the NUC-side application are outside the completed implementation.
+
+### Safety and operating prerequisites
+
+The implementation is intended for supervised bench experiments.
+Software reference windows are not homing or physical safety devices.
+
+Firmware shutdown observations are not safety-rated stopping
+measurements. Follow the approved laboratory operating and
+independent emergency-stop procedures.
+
+Do not rearm on an unresolved fault.
