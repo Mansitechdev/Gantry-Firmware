@@ -486,6 +486,9 @@ static console_error_t Console_CspRun(uint8_t mask, const int32_t delta[2])
         (unsigned long)stop.attempts[0],(unsigned long)stop.attempts[1],
         (unsigned)stop.statusword[0],(unsigned)stop.statusword[1],
         (long)stop.velocity[0],(long)stop.velocity[1]); Console_Print(msg);
+    snprintf(msg,sizeof(msg),"CSP TIMING | late_confirm_cycles=%lu\r\n",
+             (unsigned long)r.late_confirm_cycles);
+    Console_Print(msg);
     if (r.detail!=CSP_DIAG_NONE) {
         snprintf(msg,sizeof(msg),"CSP DIAG | detail=%u axis_bit=%u cycle=%lu sync_fault=%u FIRST_FAILED_CHECK\r\n",
             (unsigned)r.detail,(unsigned)r.detail_axis,(unsigned long)r.detail_cycle,(unsigned)r.sync_fault);

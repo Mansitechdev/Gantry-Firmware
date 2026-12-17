@@ -211,7 +211,26 @@ static bool exchange(void *context, uint8_t mask, const csp_point_t *point,
         uint32_t irq=__get_PRIMASK(); __disable_irq();
         uint32_t submitted=s->cycle_count, completed=s->completed_cycle_count;
         uint8_t confirmed=s->confirmed_targets, pending=s->pending_target;
+        /* The gated timer can submit SYNC immediately after the final
+         * target TXOK, before this loop observes confirmed_targets. The
+         * timer clears that mask only after a successful gated submission.
+         * Accept that stronger proof only for the exact expected cycle,
+         * final queued axis, intact gate and matching confirmed positions.
+         * No target is requeued and no scheduler deadline is relaxed. */
+        bool gated_advance=phase.stage==CX_TX && phase.remaining==phase.axis &&
+            submitted==point->cycle &&
+            ((completed==phase.previous_cycle && s->tx_pending) ||
+             (completed==point->cycle && !s->tx_pending)) &&
+            !pending && !confirmed && s->enabled && s->target_gated &&
+            s->required_targets==mask && !CANopen_SYNC_HasTxFault() &&
+            (s->target_history_mask & mask)==mask &&
+            (!(mask & 1U) || s->last_confirmed_target[0]==point->target[0]) &&
+            (!(mask & 2U) || s->last_confirmed_target[1]==point->target[1]);
         __set_PRIMASK(irq);
+        if (gated_advance) {
+            if (!Cx_Confirmed(&phase,phase.axis,ms)) CX_FAIL(CSP_DIAG_TARGET_CONFIRM,phase.axis);
+            ++c->report->late_confirm_cycles;
+        }
         if (phase.stage==CX_QUEUE || phase.stage==CX_TX) {
             if (submitted!=phase.previous_cycle || completed!=phase.previous_cycle) CX_FAIL(CSP_DIAG_TARGET_CYCLE,phase.axis);
             uint8_t bit=phase.axis;

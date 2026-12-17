@@ -29,6 +29,7 @@ static unsigned sync_sent, targets_sent, stop_attempts, feedback_count, pass, fa
 static unsigned cancel_at_target, session_fail_at_sync, suppress_z_after_feedback;
 static int32_t target[2];
 static bool sync_pending;
+static unsigned race_mode, race_hits;
 static uint8_t enable_mask, fail_enable_mask, cancel_enable_mask, drift_enable_mask, stale_target_mask;
 static uint8_t fresh_read_mask, fail_read_mask;
 static unsigned enable_calls, session_calls, session_fail_at_call;
@@ -131,6 +132,12 @@ HAL_StatusTypeDef CANopen_SendRPDO1(uint16_t cob_id,uint16_t cw,int8_t mode,uint
  * SYNC; produce both feedback frames only after SYNC TXOK. */
 void CAN_Driver_ServiceRx(void)
 {
+    /* At 1 ms, delay main-loop polling so the final target TXOK and
+     * the following TIM6 deadline occur before the next snapshot. */
+    bool race=race_mode && !race_hits && sync_sent==1U && pending_bit &&
+        !(pending_bit&suppress_tx_mask) &&
+        (race_mode==5U || (uint8_t)(sent_targets|pending_bit)==expected_mask);
+    if (race) clock_us=next_timer-100U;
     clock_us+=100U; mock_dwt.CYCCNT=clock_us;
     if (pending_bit && !(pending_bit&suppress_tx_mask) && clock_us>pending_since) {
         uint8_t bit=pending_bit; pending_bit=0U; sent_targets|=bit;
@@ -153,6 +160,19 @@ void CAN_Driver_ServiceRx(void)
         if (suppress_z_after_feedback && feedback_count>=suppress_z_after_feedback) suppress_tx_mask=2U;
     }
     if (clock_us>=next_timer) { next_timer+=1000U; CANopen_SYNC_TimerTick(); }
+    if (race && race_mode==5U) ++race_hits; /* first target only; gate must refuse */
+    if (race && sync_pending) {
+        if (race_mode!=5U) ++race_hits;
+        /* Mode 2: even SYNC TXOK occurs before the main-loop snapshot. */
+        if (race_mode==2U) {
+            clock_us+=100U; mock_dwt.CYCCNT=clock_us;
+            sync_pending=false;
+            CANopen_SYNC_OnTxComplete(pending_mailbox);
+            feedback_due=clock_us+100U;
+        }
+        if (race_mode==3U) suppress_feedback_mask=expected_mask;
+        if (race_mode==4U) cancelled=true;
+    }
     CANopen_SYNC_CheckTimeout();
 }
 static bool session_ok(void *ctx)
@@ -174,6 +194,7 @@ static void init(uint8_t mask)
     stop_failed_mask=suppress_tx_mask=suppress_feedback_mask=stale_feedback_mask=shutdown_mask=0U;
     targets_sent=sync_sent=feedback_count=stop_attempts=cancel_at_target=session_fail_at_sync=0U;
     suppress_z_after_feedback=0U;
+    race_mode=race_hits=0U;
     armed=session=order_ok=true; cancelled=false;
     enable_mask=fail_enable_mask=cancel_enable_mask=drift_enable_mask=stale_target_mask=0U;
     fresh_read_mask=fail_read_mask=0U; enable_calls=0U; enable_delay_us=0U;
@@ -248,6 +269,32 @@ int main(void)
     verdict("C12 actual adapter records target-bearing timing log",TimingLog_GetCount()==EXPECTED_CYCLES&&last&&last->cycle==EXPECTED_CYCLES&&last->target_valid_mask==3&&last->x_target==160&&last->z_target==127);
     init(2); r=CspProduction_Run(2,plans,&hooks);
     verdict("C12 actual single-Z adapter leaves X out of target and shutdown masks",r.run.reason==CSP_CHECK_OK&&sync_sent==EXPECTED_CYCLES&&targets_sent==EXPECTED_CYCLES&&order_ok&&stopped(&r,2));
+#if CSP_CYCLE_PERIOD_MS == 1U
+    for (uint8_t m=1U;m<=3U;++m) {
+        for (unsigned mode=1U;mode<=2U;++mode) {
+            init(m); race_mode=mode; r=CspProduction_Run(m,plans,&hooks);
+            printf("Race mask=%u mode=%u hits=%u detail=%u cycle=%lu sync_fault=%u accepted=%lu\n",m,mode,race_hits,(unsigned)r.detail,(unsigned long)r.detail_cycle,(unsigned)r.sync_fault,(unsigned long)r.run.accepted_cycles);
+            verdict("Final target TXOK and SYNC interrupt before snapshot",
+                race_hits==1U && r.late_confirm_cycles==1U && r.run.reason==CSP_CHECK_OK && r.clean_finished &&
+                r.run.accepted_cycles==EXPECTED_CYCLES && sync_sent==EXPECTED_CYCLES &&
+                targets_sent==EXPECTED_CYCLES*(m==3U?2U:1U) && order_ok &&
+                stopped(&r,m) && !CANopen_SYNC_HasTxFault());
+        }
+    }
+    init(2); race_mode=3U; r=CspProduction_Run(2,plans,&hooks);
+    verdict("Raced SYNC does not bypass missing current feedback",
+        race_hits==1U && r.run.reason==CSP_CHECK_TRANSPORT &&
+        r.run.accepted_cycles==1U && stopped(&r,2) && CANopen_SYNC_HasTxFault());
+    init(2); race_mode=4U; r=CspProduction_Run(2,plans,&hooks);
+    verdict("Raced SYNC does not bypass cancellation",
+        race_hits==1U && r.run.reason==CSP_CHECK_CANCELLED &&
+        r.run.accepted_cycles==1U && stopped(&r,2) && CANopen_SYNC_HasTxFault());
+    init(3); race_mode=5U; r=CspProduction_Run(3,plans,&hooks);
+    verdict("First target alone cannot authorize paired SYNC",
+        race_hits==1U && r.run.reason==CSP_CHECK_TRANSPORT &&
+        r.run.accepted_cycles==1U && sync_sent==1U && r.late_confirm_cycles==0U &&
+        r.sync_fault==SYNC_DIAG_DEADLINE_TARGET_MISSING && stopped(&r,3));
+#endif
     init(3); suppress_tx_mask=2; r=CspProduction_Run(3,plans,&hooks);
     verdict("C12 missing Z TXOK aborts before any SYNC",r.run.reason==CSP_CHECK_TRANSPORT&&sync_sent==0&&targets_sent==2&&stopped(&r,3)&&r.run.abort_requested&&CANopen_SYNC_HasTxFault());
     init(3); suppress_feedback_mask=2; r=CspProduction_Run(3,plans,&hooks);
@@ -295,7 +342,7 @@ int main(void)
         r.detail==CSP_DIAG_SESSION && r.detail_cycle==1U &&
         r.sync_fault==SYNC_DIAG_NONE && stopped(&r,3));
     init(3); r=CspProduction_Run(3,plans,&hooks);
-    verdict("Successful run has no error detail",r.run.reason==CSP_CHECK_OK && r.detail==CSP_DIAG_NONE && r.sync_fault==SYNC_DIAG_NONE);
+    verdict("Successful run has no error detail",r.run.reason==CSP_CHECK_OK && r.detail==CSP_DIAG_NONE && r.sync_fault==SYNC_DIAG_NONE && r.late_confirm_cycles==0U);
     /* Readiness: production command owns all enable attempts until shutdown. */
     const int32_t delta_pair[2]={3,-3};
     init_disabled(3); r=CspProduction_PrepareAndRun(3,delta_pair,&hooks);
