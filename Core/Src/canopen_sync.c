@@ -105,6 +105,13 @@ void CANopen_SYNC_Init(void)
  * =========================================================
  */
 
+/* Gated start: TIM6 runs free, so the first tick after Start can come at any
+ * time in the next 1 ms. At a 1 ms period that left too little time for the
+ * first target (17 Dec: Z, cycle 1, sync_fault 4). Ignore that first partial
+ * tick so the first deadline is
+ * between period_ms and period_ms + 1 ms after Start. */
+static volatile bool gated_start_partial_tick = false;
+
 static HAL_StatusTypeDef Start(uint32_t period_ms, uint8_t mask)
 {
     if (period_ms == 0U || period_ms > 1000U)
@@ -145,6 +152,7 @@ static HAL_StatusTypeDef Start(uint32_t period_ms, uint8_t mask)
     sync_abort_requested = false;
     sync_state.target_gated = mask != 0U;
     sync_state.required_targets = mask;
+    gated_start_partial_tick = mask != 0U;
     sync_state.enabled = true;
 
     __set_PRIMASK(primask);
@@ -427,6 +435,13 @@ void CANopen_SYNC_TimerTick(void)
     __disable_irq();
     if (!sync_state.enabled)
     {
+        __set_PRIMASK(primask);
+        return;
+    }
+
+    if (gated_start_partial_tick)
+    {
+        gated_start_partial_tick = false;
         __set_PRIMASK(primask);
         return;
     }

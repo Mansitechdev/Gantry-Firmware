@@ -80,6 +80,9 @@ typedef struct {
     bool started, clean_finished;
     uint8_t shutdown_attempted_mask, shutdown_enqueued_mask;
     uint8_t initial_off_mask, enable_attempted_mask;
+    /* Last-target confirmations reconciled from a gated SYNC submission.
+     * May include a cycle whose subsequent feedback fails. */
+    uint32_t late_confirm_cycles;
 } csp_production_report_t;
 
 /* Recognize exact 'csp x|z|xz ...' commands, including signed deltas. */

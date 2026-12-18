@@ -486,6 +486,9 @@ static console_error_t Console_CspRun(uint8_t mask, const int32_t delta[2])
         (unsigned long)stop.attempts[0],(unsigned long)stop.attempts[1],
         (unsigned)stop.statusword[0],(unsigned)stop.statusword[1],
         (long)stop.velocity[0],(long)stop.velocity[1]); Console_Print(msg);
+    snprintf(msg,sizeof(msg),"CSP TIMING | late_confirm_cycles=%lu\r\n",
+             (unsigned long)r.late_confirm_cycles);
+    Console_Print(msg);
     if (r.detail!=CSP_DIAG_NONE) {
         snprintf(msg,sizeof(msg),"CSP DIAG | detail=%u axis_bit=%u cycle=%lu sync_fault=%u FIRST_FAILED_CHECK\r\n",
             (unsigned)r.detail,(unsigned)r.detail_axis,(unsigned long)r.detail_cycle,(unsigned)r.sync_fault);
@@ -1332,6 +1335,10 @@ console_error_t TimingLog_DumpUART(void)
             len,
             HAL_MAX_DELAY
         );
+        /* A 1 ms log (1,500-2,000 rows) takes 10+ s at 115200 baud. Drain the
+         * CAN RX ring between rows so heartbeats/EMCY cannot overflow it while
+         * the console is busy printing (W16 RX DROP after `log dump`). */
+        CAN_Driver_ServiceRx();
     }
 
     char end_msg[] = "LOG_END\r\n";
