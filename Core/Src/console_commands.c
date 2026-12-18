@@ -1335,6 +1335,10 @@ console_error_t TimingLog_DumpUART(void)
             len,
             HAL_MAX_DELAY
         );
+        /* A 1 ms log (1,500-2,000 rows) takes 10+ s at 115200 baud. Drain the
+         * CAN RX ring between rows so heartbeats/EMCY cannot overflow it while
+         * the console is busy printing (W16 RX DROP after `log dump`). */
+        CAN_Driver_ServiceRx();
     }
 
     char end_msg[] = "LOG_END\r\n";
